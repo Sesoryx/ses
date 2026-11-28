@@ -49,6 +49,29 @@ void RemoveTrackCommand::undo()
         m_->insertTrack(index_, track_);
 }
 
+ReorderTracksCommand::ReorderTracksCommand(ProjectModel* m, QString trackId, int newIndex)
+    : m_(m), trackId_(std::move(trackId))
+{
+    before_ = m_->trackIndex(trackId_);
+    if (before_ < 0)
+        return;
+    after_ = std::clamp(newIndex, 0, int(m_->project().tracks.size()) - 1);
+    valid_ = true;
+    setText(QObject::tr("Reorder tracks"));
+}
+
+void ReorderTracksCommand::redo()
+{
+    if (valid_)
+        m_->moveTrack(trackId_, after_);
+}
+
+void ReorderTracksCommand::undo()
+{
+    if (valid_)
+        m_->moveTrack(trackId_, before_);
+}
+
 // ---- clips ------------------------------------------------------------------
 
 AddClipCommand::AddClipCommand(ProjectModel* m, QString trackId, Clip c, int index, QUndoCommand* parent)
@@ -177,6 +200,89 @@ void TrimClipCommand::undo()
     m_->setClipTrim(clipId_, before_);
     m_->setClipFade(clipId_, true, beforeFadeIn_);
     m_->setClipFade(clipId_, false, beforeFadeOut_);
+}
+
+SlipClipCommand::SlipClipCommand(ProjectModel* m, QString clipId, int64_t sourceOffset)
+    : m_(m), clipId_(std::move(clipId)), after_(sourceOffset)
+{
+    before_ = m_->clipTrim(clipId_).sourceOffset;
+    setText(QObject::tr("Slip clip"));
+}
+
+bool SlipClipCommand::mergeWith(const QUndoCommand* other)
+{
+    if (other->id() != Id)
+        return false;
+    const auto* o = static_cast<const SlipClipCommand*>(other);
+    if (o->clipId_ != clipId_)
+        return false;
+    after_ = o->after_; // keep original before_; redo() equals o->redo()
+    return true;
+}
+
+void SlipClipCommand::redo()
+{
+    m_->setClipSourceOffset(clipId_, after_);
+}
+
+void SlipClipCommand::undo()
+{
+    m_->setClipSourceOffset(clipId_, before_);
+}
+
+CreateCrossfadeCommand::CreateCrossfadeCommand(ProjectModel* m, QString firstClipId,
+                                               QString secondClipId, QString curve)
+    : m_(m)
+{
+    const Track* t1 = nullptr;
+    const Track* t2 = nullptr;
+    const Clip* c1 = m_->project().clipById(firstClipId, &t1);
+    const Clip* c2 = m_->project().clipById(secondClipId, &t2);
+    if (!c1 || !c2 || t1 != t2 || c1 == c2)
+        return;
+    const Clip* out = c1; // the one starting first fades out
+    const Clip* in = c2;
+    if (in->timelineStart < out->timelineStart)
+        std::swap(out, in);
+    const int64_t overlap = std::min(out->end(), in->end()) - in->timelineStart;
+    if (overlap <= 0)
+        return;
+    outId_ = out->id;
+    inId_ = in->id;
+    beforeOut_ = out->fadeOut;
+    beforeIn_ = in->fadeIn;
+    afterOut_ = Fade{ overlap, curve, {} };
+    afterIn_ = Fade{ overlap, curve, {} };
+    valid_ = true;
+    setText(QObject::tr("Create crossfade"));
+}
+
+bool CreateCrossfadeCommand::mergeWith(const QUndoCommand* other)
+{
+    if (other->id() != Id)
+        return false;
+    const auto* o = static_cast<const CreateCrossfadeCommand*>(other);
+    if (!o->valid_ || o->outId_ != outId_ || o->inId_ != inId_)
+        return false;
+    afterOut_ = o->afterOut_; // the fresh overlap; keep the original before_
+    afterIn_ = o->afterIn_;
+    return true;
+}
+
+void CreateCrossfadeCommand::redo()
+{
+    if (!valid_)
+        return;
+    m_->setClipFade(outId_, false, afterOut_);
+    m_->setClipFade(inId_, true, afterIn_);
+}
+
+void CreateCrossfadeCommand::undo()
+{
+    if (!valid_)
+        return;
+    m_->setClipFade(outId_, false, beforeOut_);
+    m_->setClipFade(inId_, true, beforeIn_);
 }
 
 SetClipGainCommand::SetClipGainCommand(ProjectModel* m, QString clipId, double gain)
@@ -330,6 +436,193 @@ void SetTrackParamCommand::undo()
     m_->setTrackField(trackId_, field_, before_);
 }
 
+// ---- FX chain --------------------------------------------------------------
+
+AddFxCommand::AddFxCommand(ProjectModel* m, QString trackId, FxInstance fx, int index)
+    : m_(m), trackId_(std::move(trackId)), fx_(std::move(fx)), index_(index)
+{
+    if (fx_.id.isEmpty())
+        fx_.id = newId();
+    setText(QObject::tr("Add FX"));
+}
+
+void AddFxCommand::redo()
+{
+    m_->addFx(trackId_, index_, fx_);
+}
+
+void AddFxCommand::undo()
+{
+    m_->removeFx(trackId_, fx_.id);
+}
+
+RemoveFxCommand::RemoveFxCommand(ProjectModel* m, QString trackId, QString fxId)
+    : m_(m), trackId_(std::move(trackId))
+{
+    bool ok = false;
+    fx_ = m_->fxCopy(trackId_, fxId, &ok);
+    if (ok) {
+        index_ = m_->fxIndex(trackId_, fxId);
+        valid_ = true;
+    }
+    setText(QObject::tr("Remove FX"));
+}
+
+void RemoveFxCommand::redo()
+{
+    if (valid_)
+        m_->removeFx(trackId_, fx_.id);
+}
+
+void RemoveFxCommand::undo()
+{
+    if (valid_)
+        m_->addFx(trackId_, index_, fx_);
+}
+
+SetFxParamCommand::SetFxParamCommand(ProjectModel* m, QString trackId, QString fxId,
+                                     QString key, QJsonValue after)
+    : m_(m), trackId_(std::move(trackId)), fxId_(std::move(fxId)), key_(std::move(key)),
+      after_(std::move(after))
+{
+    bool ok = false;
+    const FxInstance fx = m_->fxCopy(trackId_, fxId_, &ok);
+    if (ok)
+        before_ = fx.params.value(key_); // absent key → Undefined
+    setText(QObject::tr("Set FX parameter"));
+}
+
+bool SetFxParamCommand::mergeWith(const QUndoCommand* other)
+{
+    if (other->id() != Id)
+        return false;
+    const auto* o = static_cast<const SetFxParamCommand*>(other);
+    if (o->trackId_ != trackId_ || o->fxId_ != fxId_ || o->key_ != key_)
+        return false;
+    after_ = o->after_; // keep original before_
+    return true;
+}
+
+void SetFxParamCommand::redo()
+{
+    m_->setFxParam(trackId_, fxId_, key_, after_);
+}
+
+void SetFxParamCommand::undo()
+{
+    m_->setFxParam(trackId_, fxId_, key_, before_);
+}
+
+// ---- automation ------------------------------------------------------------
+
+AddAutomationPointCommand::AddAutomationPointCommand(ProjectModel* m, QString trackId,
+                                                     QString laneId, QString target,
+                                                     double defaultValue, AutomationPoint point)
+    : m_(m), trackId_(std::move(trackId)), laneId_(std::move(laneId)), target_(std::move(target)),
+      defaultValue_(defaultValue), point_(std::move(point))
+{
+    createdLane_ = !m_->hasAutomationLane(trackId_, laneId_);
+    replacedValid_ = !createdLane_
+        && m_->automationPoint(trackId_, laneId_, point_.t, &replaced_);
+    setText(QObject::tr("Add automation point"));
+}
+
+void AddAutomationPointCommand::redo()
+{
+    m_->addAutomationPoint(trackId_, laneId_, target_, defaultValue_, point_);
+}
+
+void AddAutomationPointCommand::undo()
+{
+    m_->removeAutomationPoint(trackId_, laneId_, point_.t);
+    if (replacedValid_)
+        m_->insertAutomationPoint(trackId_, laneId_, replaced_);
+    if (createdLane_)
+        m_->removeAutomationLane(trackId_, laneId_);
+}
+
+MoveAutomationPointCommand::MoveAutomationPointCommand(ProjectModel* m, QString trackId,
+                                                       QString laneId, int64_t fromT,
+                                                       AutomationPoint after)
+    : m_(m), trackId_(std::move(trackId)), laneId_(std::move(laneId)), fromT_(fromT),
+      after_(std::move(after))
+{
+    if (!m_->automationPoint(trackId_, laneId_, fromT_, &before_))
+        return; // nothing to move
+    if (after_.t < 0)
+        after_.t = 0;
+    if (after_.t != fromT_) {
+        AutomationPoint displaced;
+        if (m_->automationPoint(trackId_, laneId_, after_.t, &displaced))
+            displaced_.append(displaced);
+    }
+    valid_ = true;
+    setText(QObject::tr("Move automation point"));
+}
+
+bool MoveAutomationPointCommand::mergeWith(const QUndoCommand* other)
+{
+    if (other->id() != Id)
+        return false;
+    const auto* o = static_cast<const MoveAutomationPointCommand*>(other);
+    // Only absorb chained drags of the same point: the next step starts where
+    // this one ended. Displaced points accumulate — undo restores them all.
+    if (!o->valid_ || o->trackId_ != trackId_ || o->laneId_ != laneId_ || o->fromT_ != after_.t)
+        return false;
+    after_ = o->after_;
+    displaced_ += o->displaced_;
+    return true;
+}
+
+void MoveAutomationPointCommand::redo()
+{
+    if (!valid_)
+        return;
+    // Net effect of the whole drag: the original point and every point the
+    // drag landed on are gone; the moved point sits at after_.t. Removing the
+    // displaced points here keeps merged redo() == the incremental chain.
+    m_->removeAutomationPoint(trackId_, laneId_, fromT_);
+    for (const AutomationPoint& p : displaced_)
+        m_->removeAutomationPoint(trackId_, laneId_, p.t);
+    m_->insertAutomationPoint(trackId_, laneId_, after_);
+}
+
+void MoveAutomationPointCommand::undo()
+{
+    if (!valid_)
+        return;
+    m_->removeAutomationPoint(trackId_, laneId_, after_.t);
+    m_->insertAutomationPoint(trackId_, laneId_, before_);
+    for (const AutomationPoint& p : displaced_)
+        m_->insertAutomationPoint(trackId_, laneId_, p);
+}
+
+RemoveAutomationPointsCommand::RemoveAutomationPointsCommand(ProjectModel* m, QString trackId,
+                                                             QString laneId, QList<int64_t> times)
+    : m_(m), trackId_(std::move(trackId)), laneId_(std::move(laneId))
+{
+    std::sort(times.begin(), times.end());
+    times.erase(std::unique(times.begin(), times.end()), times.end());
+    for (int64_t at : times) {
+        AutomationPoint p;
+        if (m_->automationPoint(trackId_, laneId_, at, &p))
+            removed_.append(p);
+    }
+    setText(QObject::tr("Remove automation points"));
+}
+
+void RemoveAutomationPointsCommand::redo()
+{
+    for (const AutomationPoint& p : removed_)
+        m_->removeAutomationPoint(trackId_, laneId_, p.t);
+}
+
+void RemoveAutomationPointsCommand::undo()
+{
+    for (const AutomationPoint& p : removed_)
+        m_->insertAutomationPoint(trackId_, laneId_, p);
+}
+
 SetAbFaderCommand::SetAbFaderCommand(ProjectModel* m, double value)
     : m_(m), after_(value)
 {
@@ -388,6 +681,34 @@ void SetAbRoutingCommand::redo()
 void SetAbRoutingCommand::undo()
 {
     m_->setTrackField(trackId_, TrackField::AbRouting, before_);
+}
+
+SetBusChainCommand::SetBusChainCommand(ProjectModel* m, bool busB, BusChain after)
+    : m_(m), busB_(busB), after_(std::move(after))
+{
+    before_ = busB_ ? m_->project().ab.busB : m_->project().ab.busA;
+    setText(QObject::tr("Set bus chain"));
+}
+
+bool SetBusChainCommand::mergeWith(const QUndoCommand* other)
+{
+    if (other->id() != Id)
+        return false;
+    const auto* o = static_cast<const SetBusChainCommand*>(other);
+    if (o->busB_ != busB_)
+        return false;
+    after_ = o->after_; // keep original before_
+    return true;
+}
+
+void SetBusChainCommand::redo()
+{
+    m_->setBusChain(busB_, after_);
+}
+
+void SetBusChainCommand::undo()
+{
+    m_->setBusChain(busB_, before_);
 }
 
 AbBusCommand::AbBusCommand(ProjectModel* m, Kind kind)
@@ -473,6 +794,24 @@ void SetProjectNameCommand::redo()
 void SetProjectNameCommand::undo()
 {
     m_->setProjectName(before_);
+}
+
+AddMarkerCommand::AddMarkerCommand(ProjectModel* m, Marker marker)
+    : m_(m), marker_(std::move(marker))
+{
+    if (marker_.id.isEmpty())
+        marker_.id = newId();
+    setText(QObject::tr("Add marker"));
+}
+
+void AddMarkerCommand::redo()
+{
+    m_->addMarker(marker_);
+}
+
+void AddMarkerCommand::undo()
+{
+    m_->removeMarker(marker_.id);
 }
 
 } // namespace ses::core

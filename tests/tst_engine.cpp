@@ -566,6 +566,49 @@ private slots:
         QCOMPARE(sentinel, 7.0f); // reject output-size overflow without writing
     }
 
+    // TSan gate ordering (do not move below the decode tests): GCC 16 and Clang
+    // libtsan share a thread-registry bookkeeping bug — after QThreadPool workers
+    // exit (decodePoolFillsMediaCache), the next pthread_create trips
+    // "CHECK failed: sanitizer_thread_registry.cpp:186 live_.try_emplace". A 25-line
+    // pure-Qt repro (QThreadPool teardown, then pthread_create) reproduces it with
+    // no ses code, so it is a toolchain artifact, not a race here. This is the only
+    // test that creates threads after the pool test would have run — keep it above
+    // the decode tests; everything after pool teardown creates no threads.
+    void devicePlaysPublishedPlanThroughCallback()
+    {
+        // End-to-end P2: a real plan published into the device slot, played on
+        // the null backend, must produce the clip's samples in the callback.
+        resetArena(makeTone(48000, 0.2)); // 0.5 amplitude
+        AudioDevice dev;
+        QVERIFY(dev.openOnBackend(ma_backend_null, 48000, 256));
+        dev.planSlot().publish(new RenderPlan(singleClipPlan(0)));
+        QVERIFY(dev.start());
+        QVERIFY(dev.sendCommand({ RtCommand::Play }));
+
+        // The master peak must reach the clip's amplitude (0.5), proving the
+        // plan path — not the raw mixer fallback — produced the samples.
+        Telemetry t{};
+        t = waitFor(dev, t, [](const Telemetry& x) { return x.masterPeak > 0.45f; });
+        QVERIFY(t.masterPeak <= 0.55f);
+
+        // The transport advances: a later window is past the first block. The
+        // matching telemetry may be the very first (playhead = block start).
+        t = waitFor(dev, t, [](const Telemetry& x) { return x.playhead >= 256; });
+        QVERIFY(t.playhead >= 256);
+
+        // Muting the plan's clip silences the output: publish a muted plan.
+        dev.planSlot().publish(new RenderPlan(singleClipPlan(0, 1.0f, 0.0f, true)));
+        Telemetry s{};
+        s = waitFor(dev, t, [](const Telemetry& x) {
+            return x.playhead > 1000 && x.masterPeak < 0.01f;
+        });
+        QVERIFY(s.masterPeak < 0.01f);
+
+        dev.sendCommand({ RtCommand::Stop });
+        dev.stop();
+        dev.close();
+    }
+
     void decodeWavToProjectRateWithPeakLods()
     {
         QTemporaryDir dir;
@@ -739,9 +782,10 @@ private slots:
 
     // ---- render plan + slot (P2) --------------------------------------------------
 
+private:
     // Stable backing store for the samples a plan points at. The plan holds a
     // raw pointer, so the arena must outlive every render call in the test.
-    static std::vector<float> arena;
+    inline static std::vector<float> arena;
     static void resetArena(const std::vector<float>& values)
     {
         arena = values;
@@ -769,9 +813,11 @@ private slots:
         return plan;
     }
 
+private slots:
     void planMixerRendersGainPanAndMute()
     {
-        resetArena(makeTone(48000, 0.01)); // 0.5 amplitude
+        // DC 0.5: gain/pan math is directly readable on the output.
+        resetArena(std::vector<float>(8 * 2, 0.5f));
         PlanMixer mixer;
         float out[8 * 2];
 
@@ -798,15 +844,18 @@ private slots:
 
     void planMixerSchedulesByTimeline()
     {
-        const std::vector<float> tone = makeTone(48000, 0.02);
-        resetArena(tone);
         PlanMixer mixer;
         float out[8 * 2];
 
-        // Clip starts at frame 4: frames 0..3 silent, 4..7 loud.
+        // Clip starts at frame 4: frames 0..3 silent, 4..7 loud (DC fixture).
+        resetArena(std::vector<float>(32 * 2, 0.5f));
         mixer.render(singleClipPlan(4), 0, 8, out);
         QCOMPARE(out[0], 0.0f);
         QCOMPARE(out[8], 0.5f);
+
+        // Playhead inside the clip: the source offset advances with it.
+        const std::vector<float> tone = makeTone(48000, 0.02);
+        resetArena(tone);
 
         // Playhead inside the clip: the source offset advances with it.
         mixer.render(singleClipPlan(0), 2, 2, out);
@@ -817,7 +866,8 @@ private slots:
         mixer.render(singleClipPlan(0), 48000, 4, out);
         QCOMPARE(out[0], 0.0f);
 
-        // Overlapping clips on the same block sum.
+        // Overlapping clips on the same block sum (DC 0.5: 0.5 + 0.5*0.5).
+        resetArena(std::vector<float>(8 * 2, 0.5f));
         RenderPlan two;
         two.sampleRate = 48000;
         PlanClip a;
@@ -883,36 +933,6 @@ private slots:
         QCOMPARE(slot.current(), second);
     }
 
-    void devicePlaysPublishedPlanThroughCallback()
-    {
-        // End-to-end P2: a real plan published into the device slot, played on
-        // the null backend, must produce the clip's samples in the callback.
-        resetArena(makeTone(48000, 0.2)); // 0.5 amplitude
-        AudioDevice dev;
-        QVERIFY(dev.openOnBackend(ma_backend_null, 48000, 256));
-        dev.planSlot().publish(new RenderPlan(singleClipPlan(0)));
-        QVERIFY(dev.start());
-        QVERIFY(dev.sendCommand({ RtCommand::Play }));
-
-        // The master peak must reach the clip's amplitude (0.5), proving the
-        // plan path — not the raw mixer fallback — produced the samples.
-        Telemetry t{};
-        t = waitFor(dev, t, [](const Telemetry& x) { return x.masterPeak > 0.45f; });
-        QVERIFY(t.masterPeak <= 0.55f);
-        QVERIFY(t.playhead >= 256);
-
-        // Muting the plan's clip silences the output: publish a muted plan.
-        dev.planSlot().publish(new RenderPlan(singleClipPlan(0, 1.0f, 0.0f, true)));
-        Telemetry s{};
-        s = waitFor(dev, t, [](const Telemetry& x) {
-            return x.playhead > 1000 && x.masterPeak < 0.01f;
-        });
-        QVERIFY(s.masterPeak < 0.01f);
-
-        dev.sendCommand({ RtCommand::Stop });
-        dev.stop();
-        dev.close();
-    }
 };
 
 QTEST_GUILESS_MAIN(TestEngineCore)

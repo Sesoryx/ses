@@ -27,6 +27,10 @@ public:
     // ---- mutation API (called by commands; also emits change signals) ----
     void insertTrack(int index, const Track& t);
     void removeTrack(const QString& id);
+    // Vector position is the display order; Track::order stays free-form
+    // metadata (settable via setTrackField) and is never renumbered here, so
+    // undo() restores the exact JSON state.
+    void moveTrack(const QString& id, int index);
     int trackIndex(const QString& id) const;
     void setTrackField(const QString& id, TrackField f, const QVariant& v);
 
@@ -34,6 +38,9 @@ public:
     void removeClip(const QString& clipId);
     void replaceClip(const QString& clipId, const Clip& c);
     void setClipTrim(const QString& clipId, const ClipTrim& t); // clamped to media bounds
+    // Slip only: shifts the source window, length/start untouched (clamped to
+    // keep the window inside the media).
+    void setClipSourceOffset(const QString& clipId, int64_t sourceOffset);
     void setClipGain(const QString& clipId, double g);
     void setClipFade(const QString& clipId, bool fadeIn, const Fade& f);
     void setClipMuted(const QString& clipId, bool muted);
@@ -44,6 +51,25 @@ public:
     void setAbFader(double v);
     void setAbMode(const QString& mode);
     void setAbState(const AbState& s);
+    void setBusChain(bool busB, const BusChain& chain);
+
+    // Track FX chain.
+    void addFx(const QString& trackId, int index, const FxInstance& fx);
+    void removeFx(const QString& trackId, const QString& fxId);
+    // Undefined `value` removes the key (exact undo of a fresh parameter).
+    void setFxParam(const QString& trackId, const QString& fxId, const QString& key, const QJsonValue& value);
+
+    // Automation. Points are kept sorted by t; a point at an occupied t
+    // replaces it (commands track the displaced point for exact undo).
+    bool hasAutomationLane(const QString& trackId, const QString& laneId) const;
+    bool insertAutomationPoint(const QString& trackId, const QString& laneId, const AutomationPoint& p);
+    // Creates the lane when missing (target/defaultValue describe it).
+    bool addAutomationPoint(const QString& trackId, const QString& laneId, const QString& target,
+                            double defaultValue, const AutomationPoint& p);
+    bool removeAutomationPoint(const QString& trackId, const QString& laneId, int64_t at);
+    bool removeAutomationLane(const QString& trackId, const QString& laneId);
+    bool automationPoint(const QString& trackId, const QString& laneId, int64_t at,
+                         AutomationPoint* out) const;
 
     void setProjectName(const QString& name);
     void addMarker(const Marker& m);
@@ -54,6 +80,8 @@ public:
     Clip clipCopy(const QString& clipId) const;
     QString trackIdOfClip(const QString& clipId) const;
     int clipIndex(const QString& clipId) const;
+    FxInstance fxCopy(const QString& trackId, const QString& fxId, bool* ok = nullptr) const;
+    int fxIndex(const QString& trackId, const QString& fxId) const;
 
 signals:
     void changed();          // any committed mutation (incl. undo/redo)

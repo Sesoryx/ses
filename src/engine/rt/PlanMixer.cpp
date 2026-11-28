@@ -24,7 +24,10 @@ inline float fadeGainAt(const core::PlanClip& clip, int64_t src) noexcept
         g *= float(core::fadeInGain(core::fadeCurveFromString(clip.fadeIn.curve), p));
     }
     if (clip.fadeOut.length > 0) {
-        const int64_t fromEnd = clip.length - src;
+        // fromEnd counts the frames still to play after this one; p=1 at the
+        // LAST played frame so the fade-out reaches silence before the clip
+        // ends (click-free, mirrors fadeInGain starting silent at src 0).
+        const int64_t fromEnd = clip.length - 1 - src;
         if (fromEnd >= 0 && fromEnd < clip.fadeOut.length) {
             const double p = 1.0 - double(fromEnd) / double(clip.fadeOut.length);
             g *= float(core::fadeOutGain(core::fadeCurveFromString(clip.fadeOut.curve), p));

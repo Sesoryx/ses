@@ -352,6 +352,294 @@ private slots:
         QCOMPARE(m.clipTrim(QStringLiteral("c")), original);
     }
 
+    void commandCatalogUndoRedoExact()
+    {
+        ProjectModel m;
+        MediaItem media;
+        media.id = QStringLiteral("m");
+        media.frames = 96000;
+        m.addMedia(media);
+        Track ta;
+        ta.id = QStringLiteral("ta");
+        m.insertTrack(0, ta);
+        Track tb;
+        tb.id = QStringLiteral("tb");
+        m.insertTrack(1, tb);
+        Clip c1;
+        c1.id = QStringLiteral("c1");
+        c1.mediaId = media.id;
+        c1.timelineStart = 0;
+        c1.length = 48000;
+        m.insertClip(QStringLiteral("ta"), 0, c1);
+        Clip c2;
+        c2.id = QStringLiteral("c2");
+        c2.mediaId = media.id;
+        c2.timelineStart = 24000; // overlaps c1 by 24000
+        c2.length = 48000;
+        m.insertClip(QStringLiteral("ta"), 1, c2);
+        AutomationLane lane;
+        lane.id = QStringLiteral("lane");
+        lane.target = QStringLiteral("track.gain");
+        lane.points.append(AutomationPoint{ 0, 0.5, QStringLiteral("linear") });
+        m.project().trackById(QStringLiteral("ta"))->automation.append(lane);
+        const QJsonObject initial = m.project().toJson();
+
+        // One of every P2 command that was missing from the v1 catalog.
+        m.push(new ReorderTracksCommand(&m, QStringLiteral("tb"), 0));
+        m.push(new SlipClipCommand(&m, QStringLiteral("c1"), 4800));
+        auto* crossfade = new CreateCrossfadeCommand(&m, QStringLiteral("c1"), QStringLiteral("c2"));
+        QVERIFY(crossfade->isValid());
+        m.push(crossfade);
+        FxInstance fx;
+        fx.id = QStringLiteral("fxN");
+        fx.type = QStringLiteral("comp");
+        m.push(new AddFxCommand(&m, QStringLiteral("ta"), fx, 1));
+        m.push(new SetFxParamCommand(&m, QStringLiteral("ta"), QStringLiteral("fxN"),
+                                     QStringLiteral("thresh"), -12.0));
+        m.push(new RemoveFxCommand(&m, QStringLiteral("ta"), QStringLiteral("fxN")));
+        m.push(new AddAutomationPointCommand(&m, QStringLiteral("ta"), QStringLiteral("lane"),
+            QStringLiteral("track.gain"), 1.0, AutomationPoint{ 24000, 0.8, QStringLiteral("exp") }));
+        m.push(new AddAutomationPointCommand(&m, QStringLiteral("ta"), QStringLiteral("newlane"),
+            QStringLiteral("track.pan"), 0.0, AutomationPoint{ 0, 1.0, QStringLiteral("linear") }));
+        // Moving onto an occupied t displaces the point there; undo restores both.
+        auto* moved = new MoveAutomationPointCommand(&m, QStringLiteral("ta"), QStringLiteral("lane"),
+            24000, AutomationPoint{ 0, 0.9, QStringLiteral("linear") });
+        QVERIFY(moved->isValid());
+        m.push(moved);
+        m.push(new RemoveAutomationPointsCommand(&m, QStringLiteral("ta"), QStringLiteral("lane"),
+                                                 QList<int64_t>{ 0, 99999 })); // 99999 is absent, ignored
+        BusChain chain;
+        chain.gain = 0.5;
+        chain.fxChain.append(FxInstance{ QStringLiteral("fxB"), QStringLiteral("limiter"), true, {}, {} });
+        m.push(new SetBusChainCommand(&m, true, chain));
+        m.push(new AddMarkerCommand(&m, Marker{ QStringLiteral("mkN"), QStringLiteral("verse"),
+                                                QStringLiteral("#e0af68"), 4800, {} }));
+        const QJsonObject final = m.project().toJson();
+
+        while (m.undoStack().canUndo())
+            m.undoStack().undo();
+        QCOMPARE(m.project().toJson(), initial);
+        while (m.undoStack().canRedo())
+            m.undoStack().redo();
+        QCOMPARE(m.project().toJson(), final);
+    }
+
+    void newCommandDragCoalescing()
+    {
+        ProjectModel m;
+        Track t;
+        t.id = QStringLiteral("t");
+        m.insertTrack(0, t);
+        Clip c;
+        c.id = QStringLiteral("c");
+        c.timelineStart = 0;
+        c.length = 1000;
+        m.insertClip(QStringLiteral("t"), 0, c);
+        Clip c2;
+        c2.id = QStringLiteral("c2");
+        c2.timelineStart = 500; // overlaps c by 500
+        c2.length = 1000;
+        m.insertClip(QStringLiteral("t"), 1, c2);
+        FxInstance fx;
+        fx.id = QStringLiteral("fx");
+        fx.type = QStringLiteral("eq3");
+        m.addFx(QStringLiteral("t"), 0, fx);
+        AutomationLane lane;
+        lane.id = QStringLiteral("lane");
+        lane.target = QStringLiteral("track.gain");
+        lane.points.append(AutomationPoint{ 0, 0.0, QStringLiteral("linear") });
+        lane.points.append(AutomationPoint{ 100, 0.5, QStringLiteral("linear") });
+        lane.points.append(AutomationPoint{ 200, 1.0, QStringLiteral("linear") });
+        m.project().trackById(QStringLiteral("t"))->automation.append(lane);
+        const QJsonObject initial = m.project().toJson();
+
+        // Slip drags coalesce into one step — and never merge with a trim.
+        for (int i = 1; i <= 50; ++i)
+            m.push(new SlipClipCommand(&m, QStringLiteral("c"), i * 10));
+        QCOMPARE(m.undoStack().count(), 1);
+        QCOMPARE(m.clipTrim(QStringLiteral("c")).sourceOffset, 500);
+        m.push(new TrimClipCommand(&m, QStringLiteral("c"), ClipTrim{ 0, 900, 0 }));
+        QCOMPARE(m.undoStack().count(), 2);
+        m.undoStack().undo();
+        QCOMPARE(m.clipTrim(QStringLiteral("c")), (ClipTrim{ 500, 1000, 0 })); // trim undone, slip still applied
+        m.undoStack().undo();
+        QCOMPARE(m.clipTrim(QStringLiteral("c")), (ClipTrim{ 0, 1000, 0 })); // slip undone
+        QCOMPARE(m.project().toJson(), initial);
+
+        // FX parameter drags coalesce per key; a fresh key vanishes on undo.
+        m.push(new SetFxParamCommand(&m, QStringLiteral("t"), QStringLiteral("fx"),
+                                     QStringLiteral("gain"), 1.0));
+        m.push(new SetFxParamCommand(&m, QStringLiteral("t"), QStringLiteral("fx"),
+                                     QStringLiteral("gain"), 2.5));
+        QCOMPARE(m.undoStack().count(), 1);
+        QCOMPARE(m.fxCopy(QStringLiteral("t"), QStringLiteral("fx")).params.value(QStringLiteral("gain")).toDouble(), 2.5);
+        m.undoStack().undo();
+        QVERIFY(!m.fxCopy(QStringLiteral("t"), QStringLiteral("fx")).params.contains(QStringLiteral("gain")));
+
+        // Automation point drags coalesce into one step; points displaced along
+        // the way come back on undo.
+        m.push(new MoveAutomationPointCommand(&m, QStringLiteral("t"), QStringLiteral("lane"), 0,
+            AutomationPoint{ 100, 0.1, QStringLiteral("linear") })); // displaces the point at 100
+        m.push(new MoveAutomationPointCommand(&m, QStringLiteral("t"), QStringLiteral("lane"), 100,
+            AutomationPoint{ 200, 0.2, QStringLiteral("linear") })); // displaces the point at 200
+        m.push(new MoveAutomationPointCommand(&m, QStringLiteral("t"), QStringLiteral("lane"), 200,
+            AutomationPoint{ 300, 0.3, QStringLiteral("linear") }));
+        QCOMPARE(m.undoStack().count(), 1);
+        m.undoStack().undo();
+        QVERIFY(m.automationPoint(QStringLiteral("t"), QStringLiteral("lane"), 0, nullptr));
+        QVERIFY(m.automationPoint(QStringLiteral("t"), QStringLiteral("lane"), 100, nullptr));
+        QVERIFY(m.automationPoint(QStringLiteral("t"), QStringLiteral("lane"), 200, nullptr));
+        AutomationPoint restored;
+        QVERIFY(m.automationPoint(QStringLiteral("t"), QStringLiteral("lane"), 100, &restored));
+        QCOMPARE(restored.value, 0.5); // the displaced original, not the drag value
+
+        // Crossfade drags coalesce for the same clip pair.
+        m.push(new CreateCrossfadeCommand(&m, QStringLiteral("c"), QStringLiteral("c2"),
+                                          QStringLiteral("linear")));
+        m.push(new CreateCrossfadeCommand(&m, QStringLiteral("c"), QStringLiteral("c2"),
+                                          QStringLiteral("equalPower")));
+        QCOMPARE(m.undoStack().count(), 1);
+        QCOMPARE(m.clipCopy(QStringLiteral("c")).fadeOut.curve, QStringLiteral("equalPower"));
+
+        while (m.undoStack().canUndo())
+            m.undoStack().undo();
+        QCOMPARE(m.project().toJson(), initial);
+    }
+
+    void createCrossfadeIsValidOnlyForRealOverlaps()
+    {
+        ProjectModel m;
+        MediaItem media;
+        media.id = QStringLiteral("m");
+        media.frames = 96000;
+        m.addMedia(media);
+        Track t;
+        t.id = QStringLiteral("t");
+        m.insertTrack(0, t);
+        Track other;
+        other.id = QStringLiteral("other");
+        m.insertTrack(1, other);
+        Clip a;
+        a.id = QStringLiteral("a");
+        a.mediaId = media.id;
+        a.timelineStart = 0;
+        a.length = 48000;
+        m.insertClip(QStringLiteral("t"), 0, a);
+        Clip b;
+        b.id = QStringLiteral("b");
+        b.mediaId = media.id;
+        b.timelineStart = 24000; // overlap [24000, 48000) = 24000 frames
+        b.length = 48000;
+        m.insertClip(QStringLiteral("t"), 1, b);
+        Clip far;
+        far.id = QStringLiteral("far");
+        far.mediaId = media.id;
+        far.timelineStart = 200000;
+        far.length = 1000;
+        m.insertClip(QStringLiteral("other"), 0, far);
+        Clip d;
+        d.id = QStringLiteral("d");
+        d.mediaId = media.id;
+        d.timelineStart = 24000; // overlaps `a`, but on another track
+        d.length = 48000;
+        m.insertClip(QStringLiteral("other"), 1, d);
+        const QJsonObject initial = m.project().toJson();
+
+        // No overlap, cross-track and self pairs are honest no-ops.
+        const CreateCrossfadeCommand disjoint(&m, QStringLiteral("a"), QStringLiteral("far"));
+        QVERIFY(!disjoint.isValid());
+        const CreateCrossfadeCommand crossTrack(&m, QStringLiteral("a"), QStringLiteral("d"));
+        QVERIFY(!crossTrack.isValid());
+        const CreateCrossfadeCommand same(&m, QStringLiteral("a"), QStringLiteral("a"));
+        QVERIFY(!same.isValid());
+
+        // The real one sets complementary fades over the overlap.
+        m.push(new CreateCrossfadeCommand(&m, QStringLiteral("a"), QStringLiteral("b"),
+                                          QStringLiteral("equalPower")));
+        QCOMPARE(m.clipCopy(QStringLiteral("a")).fadeOut.length, 24000);
+        QCOMPARE(m.clipCopy(QStringLiteral("a")).fadeOut.curve, QStringLiteral("equalPower"));
+        QCOMPARE(m.clipCopy(QStringLiteral("b")).fadeIn.length, 24000);
+        QCOMPARE(m.clipCopy(QStringLiteral("b")).fadeIn.curve, QStringLiteral("equalPower"));
+        m.undoStack().undo();
+        QCOMPARE(m.project().toJson(), initial);
+    }
+
+    void fxCommandsRestoreChainExactly()
+    {
+        ProjectModel m;
+        Track t;
+        t.id = QStringLiteral("t");
+        m.insertTrack(0, t);
+        FxInstance a;
+        a.id = QStringLiteral("a");
+        a.type = QStringLiteral("gain");
+        FxInstance b;
+        b.id = QStringLiteral("b");
+        b.type = QStringLiteral("eq3");
+        m.addFx(QStringLiteral("t"), 0, a);
+        m.addFx(QStringLiteral("t"), 1, b);
+        const QJsonObject initial = m.project().toJson();
+        const auto chainIds = [&m]() {
+            QStringList ids;
+            for (const FxInstance& fx : m.project().trackById(QStringLiteral("t"))->fxChain)
+                ids.append(fx.id);
+            return ids;
+        };
+
+        FxInstance c;
+        c.id = QStringLiteral("c");
+        c.type = QStringLiteral("comp");
+        m.push(new AddFxCommand(&m, QStringLiteral("t"), c, 1));
+        QCOMPARE(chainIds(), QStringList({ QStringLiteral("a"), QStringLiteral("c"), QStringLiteral("b") }));
+        m.push(new RemoveFxCommand(&m, QStringLiteral("t"), QStringLiteral("a")));
+        QCOMPARE(chainIds(), QStringList({ QStringLiteral("c"), QStringLiteral("b") }));
+
+        // Undo restores the chain position, not just membership.
+        m.undoStack().undo();
+        QCOMPARE(chainIds(), QStringList({ QStringLiteral("a"), QStringLiteral("c"), QStringLiteral("b") }));
+        m.undoStack().undo();
+        QCOMPARE(chainIds(), QStringList({ QStringLiteral("a"), QStringLiteral("b") }));
+        QCOMPARE(m.project().toJson(), initial);
+
+        // RemoveFx of a missing id is an honest no-op.
+        const RemoveFxCommand missing(&m, QStringLiteral("t"), QStringLiteral("nope"));
+        QVERIFY(!missing.isValid());
+    }
+
+    void reorderAndMarkerCommandsAreExact()
+    {
+        ProjectModel m;
+        for (int i = 0; i < 3; ++i) {
+            Track t;
+            t.id = QStringLiteral("t%1").arg(i);
+            m.insertTrack(i, t);
+        }
+        const QJsonObject initial = m.project().toJson();
+
+        m.push(new ReorderTracksCommand(&m, QStringLiteral("t2"), 0));
+        QCOMPARE(m.project().tracks[0].id, QStringLiteral("t2"));
+        QCOMPARE(m.project().tracks[1].id, QStringLiteral("t0"));
+        m.push(new ReorderTracksCommand(&m, QStringLiteral("t2"), 99)); // clamps to the end
+        QCOMPARE(m.project().tracks[2].id, QStringLiteral("t2"));
+
+        // Markers at equal samples keep insertion order (undo is exact).
+        m.push(new AddMarkerCommand(&m, Marker{ QStringLiteral("mk1"), QStringLiteral("a"),
+                                                QStringLiteral("#fff"), 100, {} }));
+        m.push(new AddMarkerCommand(&m, Marker{ QStringLiteral("mk2"), QStringLiteral("b"),
+                                                QStringLiteral("#fff"), 100, {} }));
+        QCOMPARE(m.project().markers.size(), 2);
+        QCOMPARE(m.project().markers[0].id, QStringLiteral("mk1"));
+        QCOMPARE(m.project().markers[1].id, QStringLiteral("mk2"));
+
+        while (m.undoStack().canUndo())
+            m.undoStack().undo();
+        QCOMPARE(m.project().toJson(), initial);
+
+        // A missing track is an honest no-op.
+        const ReorderTracksCommand missing(&m, QStringLiteral("missing"), 0);
+        QVERIFY(!missing.isValid());
+    }
+
     void randomCommandConsistency()
     {
         ProjectModel m;
@@ -377,6 +665,8 @@ private slots:
         QVector<QJsonObject> history{ m.project().toJson() };
         int nextTrack = 2;
         int nextClip = 2;
+        int nextFx = 0;
+        int nextMarker = 0;
 
         const auto addTrack = [&]() -> QUndoCommand* {
             Track t;
@@ -405,6 +695,8 @@ private slots:
 
             QSet<QString> trackIds;
             QSet<QString> clipIds;
+            QSet<QString> markerIds;
+            int64_t prevMarker = std::numeric_limits<int64_t>::min();
             for (const Track& t : m.project().tracks) {
                 QVERIFY2(!t.id.isEmpty() && !trackIds.contains(t.id),
                          qPrintable(context + QStringLiteral(": duplicate/empty track id")));
@@ -422,6 +714,32 @@ private slots:
                                  && c.fadeOut.length >= 0 && c.fadeOut.length <= c.length,
                              qPrintable(context + QStringLiteral(": fade escaped clip bounds")));
                 }
+                QSet<QString> fxIds;
+                for (const FxInstance& fx : t.fxChain) {
+                    QVERIFY2(!fx.id.isEmpty() && !fxIds.contains(fx.id),
+                             qPrintable(context + QStringLiteral(": duplicate/empty fx id")));
+                    fxIds.insert(fx.id);
+                }
+                QSet<QString> laneIds;
+                for (const AutomationLane& lane : t.automation) {
+                    QVERIFY2(!lane.id.isEmpty() && !laneIds.contains(lane.id),
+                             qPrintable(context + QStringLiteral(": duplicate/empty automation lane id")));
+                    laneIds.insert(lane.id);
+                    int64_t prevT = std::numeric_limits<int64_t>::min();
+                    for (const AutomationPoint& p : lane.points) {
+                        QVERIFY2(p.t > prevT,
+                                 qPrintable(context + QStringLiteral(": automation points not sorted/unique")));
+                        prevT = p.t;
+                    }
+                }
+            }
+            for (const Marker& mk : m.project().markers) {
+                QVERIFY2(!mk.id.isEmpty() && !markerIds.contains(mk.id),
+                         qPrintable(context + QStringLiteral(": duplicate/empty marker id")));
+                markerIds.insert(mk.id);
+                QVERIFY2(mk.sample >= prevMarker,
+                         qPrintable(context + QStringLiteral(": markers not sorted by sample")));
+                prevMarker = mk.sample;
             }
             QCOMPARE(m.project().clipCount(), clipIds.size());
         };
@@ -454,7 +772,7 @@ private slots:
                 const QString trackId = m.trackIdOfClip(clipId);
                 const ClipTrim tr = m.clipTrim(clipId);
 
-                switch (rng.bounded(12)) {
+                switch (rng.bounded(23)) {
                 case 0:
                     m.push(new TrimClipCommand(&m, clipId,
                         ClipTrim{ rng.bounded(-2000, 100000), rng.bounded(-1000, 40000),
@@ -508,6 +826,130 @@ private slots:
                 case 11:
                     m.push(new SetAbRoutingCommand(&m, trackId, rng.bounded(2) == 0
                         ? QStringLiteral("A") : QStringLiteral("both")));
+                    break;
+                case 12:
+                    m.push(new SlipClipCommand(&m, clipId, rng.bounded(-5000, 100000)));
+                    break;
+                case 13:
+                    m.push(new ReorderTracksCommand(&m, trackId,
+                                                    rng.bounded(int(m.project().tracks.size()))));
+                    break;
+                case 14: {
+                    const Track* tr = m.project().trackById(trackId);
+                    QStringList sameTrack;
+                    for (const Clip& clip : tr->clips)
+                        sameTrack.append(clip.id);
+                    if (sameTrack.size() > 1) {
+                        const QString otherId = sameTrack[rng.bounded(sameTrack.size())];
+                        auto* xf = new CreateCrossfadeCommand(&m, clipId, otherId,
+                            rng.bounded(2) == 0 ? QStringLiteral("equalPower")
+                                                : QStringLiteral("linear"));
+                        if (xf->isValid())
+                            m.push(xf);
+                        else
+                            delete xf;
+                    }
+                    break;
+                }
+                case 15: {
+                    FxInstance fx;
+                    fx.id = QStringLiteral("fx%1").arg(nextFx++);
+                    fx.type = QStringLiteral("comp");
+                    m.push(new AddFxCommand(&m, trackId, fx, rng.bounded(4)));
+                    break;
+                }
+                case 16: {
+                    const Track* tr = m.project().trackById(trackId);
+                    if (!tr->fxChain.isEmpty())
+                        m.push(new RemoveFxCommand(&m, trackId,
+                                                   tr->fxChain[rng.bounded(tr->fxChain.size())].id));
+                    break;
+                }
+                case 17: {
+                    const Track* tr = m.project().trackById(trackId);
+                    if (!tr->fxChain.isEmpty()) {
+                        const QString fxId = tr->fxChain[rng.bounded(tr->fxChain.size())].id;
+                        const QString key = rng.bounded(2) == 0 ? QStringLiteral("gain")
+                                                                : QStringLiteral("thresh");
+                        m.push(new SetFxParamCommand(&m, trackId, fxId, key,
+                                                     rng.bounded(-200, 201) / 10.0));
+                    }
+                    break;
+                }
+                case 18:
+                    m.push(new AddAutomationPointCommand(&m, trackId,
+                        QStringLiteral("lane%1").arg(rng.bounded(2)),
+                        rng.bounded(2) == 0 ? QStringLiteral("track.gain")
+                                            : QStringLiteral("track.pan"),
+                        1.0, AutomationPoint{ rng.bounded(100000),
+                                              rng.bounded(0, 201) / 100.0,
+                                              QStringLiteral("exp") }));
+                    break;
+                case 19: {
+                    struct PointRef {
+                        QString trackId;
+                        QString laneId;
+                        int64_t at;
+                    };
+                    QVector<PointRef> points;
+                    for (const Track& tr : m.project().tracks)
+                        for (const AutomationLane& lane : tr.automation)
+                            for (const AutomationPoint& p : lane.points)
+                                points.append({ tr.id, lane.id, p.t });
+                    if (!points.isEmpty()) {
+                        const PointRef pick = points[rng.bounded(points.size())];
+                        auto* mv = new MoveAutomationPointCommand(&m, pick.trackId, pick.laneId,
+                            pick.at, AutomationPoint{ rng.bounded(-1000, 100000),
+                                                      rng.bounded(0, 201) / 100.0,
+                                                      QStringLiteral("linear") });
+                        if (mv->isValid())
+                            m.push(mv);
+                        else
+                            delete mv;
+                    }
+                    break;
+                }
+                case 20: {
+                    struct LaneRef {
+                        QString trackId;
+                        QString laneId;
+                        QVector<int64_t> at;
+                    };
+                    QVector<LaneRef> lanes;
+                    for (const Track& tr : m.project().tracks)
+                        for (const AutomationLane& lane : tr.automation)
+                            if (!lane.points.isEmpty()) {
+                                LaneRef ref{ tr.id, lane.id, {} };
+                                for (const AutomationPoint& p : lane.points)
+                                    if (rng.bounded(2) == 0)
+                                        ref.at.append(p.t);
+                                lanes.append(ref);
+                            }
+                    if (!lanes.isEmpty()) {
+                        const LaneRef pick = lanes[rng.bounded(lanes.size())];
+                        if (!pick.at.isEmpty())
+                            m.push(new RemoveAutomationPointsCommand(&m, pick.trackId,
+                                                                     pick.laneId, pick.at));
+                    }
+                    break;
+                }
+                case 21: {
+                    BusChain chain;
+                    chain.gain = rng.bounded(0, 201) / 100.0;
+                    if (rng.bounded(2) == 0) {
+                        FxInstance fx;
+                        fx.id = QStringLiteral("bfx%1").arg(nextFx++);
+                        fx.type = QStringLiteral("limiter");
+                        chain.fxChain.append(fx);
+                    }
+                    m.push(new SetBusChainCommand(&m, rng.bounded(2) == 0, chain));
+                    break;
+                }
+                case 22:
+                    m.push(new AddMarkerCommand(&m, Marker{ QStringLiteral("mk%1").arg(nextMarker++),
+                                                            QStringLiteral("m"),
+                                                            QStringLiteral("#e0af68"),
+                                                            rng.bounded(100000), {} }));
                     break;
                 }
             }

@@ -4,6 +4,37 @@
 
 namespace ses::core {
 
+namespace {
+
+AutomationLane* findLane(Track* t, const QString& laneId)
+{
+    for (AutomationLane& lane : t->automation)
+        if (lane.id == laneId)
+            return &lane;
+    return nullptr;
+}
+
+const AutomationLane* findLane(const Track* t, const QString& laneId)
+{
+    for (const AutomationLane& lane : t->automation)
+        if (lane.id == laneId)
+            return &lane;
+    return nullptr;
+}
+
+void insertPoint(QVector<AutomationPoint>& points, const AutomationPoint& p)
+{
+    auto it = std::lower_bound(points.begin(), points.end(), p.t,
+                               [](const AutomationPoint& a, int64_t at) { return a.t < at; });
+    if (it != points.end() && it->t == p.t)
+        *it = p; // one point per t: the caller tracks the displaced one
+    else
+        points.insert(it, p);
+}
+
+} // namespace
+
+
 ProjectModel::ProjectModel(QObject* parent)
     : QObject(parent)
 {
@@ -29,6 +60,18 @@ void ProjectModel::removeTrack(const QString& id)
             emit changed();
             return;
         }
+}
+
+void ProjectModel::moveTrack(const QString& id, int index)
+{
+    const int from = trackIndex(id);
+    if (from < 0)
+        return;
+    index = std::clamp(index, 0, int(project_.tracks.size()) - 1);
+    if (index != from)
+        project_.tracks.move(from, index);
+    emit structureChanged();
+    emit changed();
 }
 
 int ProjectModel::trackIndex(const QString& id) const
@@ -115,6 +158,19 @@ void ProjectModel::setClipTrim(const QString& clipId, const ClipTrim& t)
     emit changed();
 }
 
+void ProjectModel::setClipSourceOffset(const QString& clipId, int64_t sourceOffset)
+{
+    Clip* c = project_.clipById(clipId);
+    if (!c)
+        return;
+    c->sourceOffset = std::max<int64_t>(0, sourceOffset);
+    if (const MediaItem* m = project_.mediaById(c->mediaId); m && m->frames > 0) {
+        const int64_t maxOffset = std::max<int64_t>(0, m->frames - c->length);
+        c->sourceOffset = std::min(c->sourceOffset, maxOffset);
+    }
+    emit changed();
+}
+
 void ProjectModel::setClipGain(const QString& clipId, double g)
 {
     if (Clip* c = project_.clipById(clipId)) {
@@ -178,6 +234,138 @@ void ProjectModel::setAbState(const AbState& s)
     emit changed();
 }
 
+void ProjectModel::setBusChain(bool busB, const BusChain& chain)
+{
+    if (busB)
+        project_.ab.busB = chain;
+    else
+        project_.ab.busA = chain;
+    emit changed();
+}
+
+void ProjectModel::addFx(const QString& trackId, int index, const FxInstance& fx)
+{
+    Track* t = project_.trackById(trackId);
+    if (!t)
+        return;
+    t->fxChain.insert(std::clamp(index, 0, int(t->fxChain.size())), fx);
+    emit changed();
+}
+
+void ProjectModel::removeFx(const QString& trackId, const QString& fxId)
+{
+    Track* t = project_.trackById(trackId);
+    if (!t)
+        return;
+    for (int i = 0; i < t->fxChain.size(); ++i)
+        if (t->fxChain[i].id == fxId) {
+            t->fxChain.remove(i);
+            emit changed();
+            return;
+        }
+}
+
+void ProjectModel::setFxParam(const QString& trackId, const QString& fxId,
+                              const QString& key, const QJsonValue& value)
+{
+    Track* t = project_.trackById(trackId);
+    if (!t)
+        return;
+    for (FxInstance& fx : t->fxChain)
+        if (fx.id == fxId) {
+            if (value.isUndefined())
+                fx.params.remove(key);
+            else
+                fx.params.insert(key, value);
+            emit changed();
+            return;
+        }
+}
+
+bool ProjectModel::hasAutomationLane(const QString& trackId, const QString& laneId) const
+{
+    const Track* t = project_.trackById(trackId);
+    return t && findLane(t, laneId);
+}
+
+bool ProjectModel::insertAutomationPoint(const QString& trackId, const QString& laneId,
+                                         const AutomationPoint& p)
+{
+    Track* t = project_.trackById(trackId);
+    AutomationLane* lane = t ? findLane(t, laneId) : nullptr;
+    if (!lane)
+        return false;
+    insertPoint(lane->points, p);
+    emit changed();
+    return true;
+}
+
+bool ProjectModel::addAutomationPoint(const QString& trackId, const QString& laneId,
+                                      const QString& target, double defaultValue,
+                                      const AutomationPoint& p)
+{
+    Track* t = project_.trackById(trackId);
+    if (!t)
+        return false;
+    AutomationLane* lane = findLane(t, laneId);
+    if (!lane) {
+        AutomationLane created;
+        created.id = laneId;
+        created.target = target;
+        created.defaultValue = defaultValue;
+        t->automation.append(created);
+        lane = &t->automation.last();
+    }
+    insertPoint(lane->points, p);
+    emit changed();
+    return true;
+}
+
+bool ProjectModel::removeAutomationPoint(const QString& trackId, const QString& laneId, int64_t at)
+{
+    Track* t = project_.trackById(trackId);
+    AutomationLane* lane = t ? findLane(t, laneId) : nullptr;
+    if (!lane)
+        return false;
+    auto it = std::lower_bound(lane->points.begin(), lane->points.end(), at,
+                               [](const AutomationPoint& a, int64_t t0) { return a.t < t0; });
+    if (it == lane->points.end() || it->t != at)
+        return false;
+    lane->points.erase(it);
+    emit changed();
+    return true;
+}
+
+bool ProjectModel::removeAutomationLane(const QString& trackId, const QString& laneId)
+{
+    Track* t = project_.trackById(trackId);
+    if (!t)
+        return false;
+    for (int i = 0; i < t->automation.size(); ++i)
+        if (t->automation[i].id == laneId) {
+            t->automation.remove(i);
+            emit changed();
+            return true;
+        }
+    return false;
+}
+
+bool ProjectModel::automationPoint(const QString& trackId, const QString& laneId, int64_t at,
+                                   AutomationPoint* out) const
+{
+    const Track* t = project_.trackById(trackId);
+    const AutomationLane* lane = t ? findLane(t, laneId) : nullptr;
+    if (!lane)
+        return false;
+    auto it = std::lower_bound(lane->points.begin(), lane->points.end(), at,
+                               [](const AutomationPoint& a, int64_t t0) { return a.t < t0; });
+    if (it == lane->points.end() || it->t != at)
+        return false;
+    if (out)
+        *out = *it;
+    return true;
+}
+
 void ProjectModel::setProjectName(const QString& name)
 {
     project_.name = name;
@@ -186,9 +374,11 @@ void ProjectModel::setProjectName(const QString& name)
 
 void ProjectModel::addMarker(const Marker& m)
 {
-    project_.markers.append(m);
-    std::sort(project_.markers.begin(), project_.markers.end(),
-              [](const Marker& a, const Marker& b) { return a.sample < b.sample; });
+    // Insert at the sorted position (after equal samples): existing markers
+    // never move, so undo() restores the exact JSON state.
+    auto it = std::upper_bound(project_.markers.begin(), project_.markers.end(), m.sample,
+                               [](int64_t at, const Marker& mk) { return at < mk.sample; });
+    project_.markers.insert(it, m);
     emit changed();
 }
 
@@ -230,6 +420,29 @@ int ProjectModel::clipIndex(const QString& clipId) const
     if (!c || !t)
         return -1;
     return int(c - t->clips.data());
+}
+
+FxInstance ProjectModel::fxCopy(const QString& trackId, const QString& fxId, bool* ok) const
+{
+    if (const Track* t = project_.trackById(trackId))
+        for (const FxInstance& fx : t->fxChain)
+            if (fx.id == fxId) {
+                if (ok)
+                    *ok = true;
+                return fx;
+            }
+    if (ok)
+        *ok = false;
+    return {};
+}
+
+int ProjectModel::fxIndex(const QString& trackId, const QString& fxId) const
+{
+    if (const Track* t = project_.trackById(trackId))
+        for (int i = 0; i < t->fxChain.size(); ++i)
+            if (t->fxChain[i].id == fxId)
+                return i;
+    return -1;
 }
 
 } // namespace ses::core
