@@ -2,6 +2,7 @@
 
 #include "core/media/MediaProbe.h"
 #include "core/persistence/Settings.h"
+#include "engine/io/Export.h"
 #include "ui/mixer/AbFader.h"
 #include "ui/shell/MainWindow.h"
 #include "ui/shell/Transport.h"
@@ -10,6 +11,7 @@
 
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QVector>
 
@@ -46,6 +48,18 @@ SmokeResult runSmoke(MainWindow& w)
     const auto decoded = w.mediaCache().find(wav);
     check(decoded && decoded->frames == 96000, "decoded arena holds the file PCM");
     check(decoded && decoded->peaks.valid(), "peak LODs folded during decode");
+
+    engine::ExportOptions exportOptions;
+    exportOptions.destination = dir.path() + QStringLiteral("/smoke-render.wav");
+    exportOptions.frames = w.model().project().duration();
+    exportOptions.format = engine::ExportFormat::Wav;
+    exportOptions.bitDepth = 32;
+    const engine::ExportResult exportResult = engine::runExport(w.model().project(), exportOptions);
+    const QFileInfo renderedFile(exportOptions.destination);
+    check(exportResult.ok && exportResult.frames == exportOptions.frames
+              && renderedFile.isFile() && renderedFile.size() > 44
+              && renderedFile.size() == exportResult.bytes,
+          "offline export renders fixture to a complete WAV");
 
     const QString clipId = w.model().project().tracks.first().clips.first().id;
     w.transport()->seek(48000);
