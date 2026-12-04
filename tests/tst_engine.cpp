@@ -1624,6 +1624,230 @@ private slots:
         QVERIFY(again.renderOffline(plan, 2048) == bounce);
     }
 
+    // ---- P4 automation: sample-indexed golden renders per target ----------------------
+
+    void automationMasterGainLandsOnExactSamples()
+    {
+        // DC 1.0 with no inserts: the output IS the master.gain lane value at
+        // every sample, and a step lands on its exact sample.
+        const std::vector<float> dc(256 * 2, 1.0f);
+        RenderPlan plan = structuredPlan({ dc }, { 0 });
+        plan.mix.master.gainLane = QVector<ses::core::AutomationPoint>{
+            { 0, 1.0, QStringLiteral("step") },
+            { 128, 0.5, QStringLiteral("step") } };
+
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade); // A-only, gA == 1 exactly
+        std::vector<float> out(256 * 2);
+        mixer.render(plan, 0, 256, out.data());
+        for (int i = 0; i < 128; ++i) {
+            QCOMPARE(out[std::size_t(i) * 2], 1.0f);
+            QCOMPARE(out[std::size_t(i) * 2 + 1], 1.0f);
+        }
+        for (int i = 128; i < 256; ++i) {
+            QCOMPARE(out[std::size_t(i) * 2], 0.5f); // the step lands exactly at 128
+            QCOMPARE(out[std::size_t(i) * 2 + 1], 0.5f);
+        }
+
+        // The lane replaces the static master gain entirely (the track.gain
+        // rule), and a non-finite/out-of-range value clamps to its domain.
+        plan.mix.master.gain = 0.25f;
+        plan.mix.master.gainLane = QVector<ses::core::AutomationPoint>{
+            { 0, -3.0, QStringLiteral("linear") },
+            { 8, 12.0, QStringLiteral("linear") } };
+        PlanMixer clamped;
+        clamped.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        clamped.render(plan, 0, 8, out.data());
+        QCOMPARE(out[0], 0.0f);   // -3 clamps to 0
+        QCOMPARE(out[8 * 2 - 2], 4.0f); // 12 clamps to the 4.0 gain ceiling
+    }
+
+    void automationAbFaderLandsOnExactSamples()
+    {
+        // Track A (DC 0.5) and track B (DC 0.25); an ab.fader step at sample
+        // 128 switches buses exactly there and overrides the RT command.
+        const std::vector<float> aDc(256 * 2, 0.5f), bDc(256 * 2, 0.25f);
+        RenderPlan plan = structuredPlan({ aDc, bDc }, { 0, 1 });
+        plan.mix.abFaderLane = QVector<ses::core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 128, 1.0, QStringLiteral("step") } };
+
+        PlanMixer mixer;
+        mixer.snapAb(0.5f, PlanMixer::AbMode::Crossfade); // overridden by the lane
+        QCOMPARE(mixer.abFaderTarget(), 0.5f);
+        std::vector<float> out(256 * 2);
+        mixer.render(plan, 0, 256, out.data());
+        for (int i = 0; i < 128; ++i) {
+            QCOMPARE(out[std::size_t(i) * 2], 0.5f);     // A only
+            QCOMPARE(out[std::size_t(i) * 2 + 1], 0.5f);
+        }
+        for (int i = 128; i < 256; ++i) {
+            QCOMPARE(out[std::size_t(i) * 2], 0.25f);    // B only, exactly at 128
+            QCOMPARE(out[std::size_t(i) * 2 + 1], 0.25f);
+        }
+    }
+
+    void automationFxParamsLandOnExactSamples()
+    {
+        // A gain insert with a step lane on its gain: the audio changes on the
+        // exact sample.
+        const std::vector<float> dc(256 * 2, 1.0f);
+        RenderPlan plan = structuredPlan({ dc }, { 0 });
+        ses::core::FxSpec gainFx;
+        gainFx.kind = ses::core::FxSpec::Kind::Gain;
+        gainFx.gain = 0.5f; // the static fallback, overridden by the lane
+        plan.mix.tracks[0].fx.push_back(gainFx);
+        plan.mix.tracks[0].fxLanes.push_back(ses::core::PlanFxLane{
+            0, ses::core::FxParam::Gain,
+            QVector<ses::core::AutomationPoint>{ { 0, 0.25, QStringLiteral("step") },
+                                                { 128, 1.0, QStringLiteral("step") } } });
+
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        std::vector<float> out(256 * 2);
+        mixer.render(plan, 0, 256, out.data());
+        for (int i = 0; i < 128; ++i)
+            QCOMPARE(out[std::size_t(i) * 2], 0.25f);
+        for (int i = 128; i < 256; ++i)
+            QCOMPARE(out[std::size_t(i) * 2], 1.0f); // lands exactly at 128
+
+        // A constant automated lane renders bit-identically to the same
+        // static parameter: one conversion table (Fx.h), zero drift.
+        RenderPlan staticPlan = structuredPlan({ dc }, { 0 });
+        ses::core::FxInstance gain;
+        gain.id = QStringLiteral("g");
+        gain.type = QStringLiteral("gain");
+        gain.params = QJsonObject{ { QStringLiteral("gain"), 0.75 } };
+        ses::core::FxSpec staticSpec;
+        QVERIFY(ses::core::makeFxSpec(gain, 48000, staticSpec));
+        staticPlan.mix.tracks[0].fx.push_back(staticSpec);
+        RenderPlan lanePlan = structuredPlan({ dc }, { 0 });
+        lanePlan.mix.tracks[0].fx.push_back(staticSpec);
+        lanePlan.mix.tracks[0].fxLanes.push_back(ses::core::PlanFxLane{
+            0, ses::core::FxParam::Gain,
+            QVector<ses::core::AutomationPoint>{ { 0, 0.75, QStringLiteral("linear") } } });
+        PlanMixer a, b;
+        a.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        b.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        const std::vector<float> renderedStatic = a.renderOffline(staticPlan, 256);
+        const std::vector<float> renderedLane = b.renderOffline(lanePlan, 256);
+        QCOMPARE(renderedLane.size(), renderedStatic.size());
+        for (std::size_t i = 0; i < renderedStatic.size(); ++i)
+            QCOMPARE(renderedLane[i], renderedStatic[i]);
+
+        // limiter ceilingDb automation: DC 1.0 sits above the ceiling, so the
+        // output IS the ceiling at every sample — another exact landing and
+        // another pin of the shared conversion.
+        RenderPlan limPlan = structuredPlan({ dc }, { 0 });
+        ses::core::FxInstance limiter;
+        limiter.id = QStringLiteral("l");
+        limiter.type = QStringLiteral("limiter");
+        limiter.params = QJsonObject{ { QStringLiteral("ceilingDb"), -0.3 } };
+        ses::core::FxSpec limSpec;
+        QVERIFY(ses::core::makeFxSpec(limiter, 48000, limSpec));
+        limPlan.mix.master.fx.push_back(limSpec);
+        limPlan.mix.master.fxLanes.push_back(ses::core::PlanFxLane{
+            0, ses::core::FxParam::LimCeiling,
+            QVector<ses::core::AutomationPoint>{ { 0, -0.3, QStringLiteral("step") },
+                                                { 128, -6.0, QStringLiteral("step") } } });
+        PlanMixer limMixer;
+        limMixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        std::vector<float> limOut(256 * 2);
+        limMixer.render(limPlan, 0, 256, limOut.data());
+        const float high = ses::core::fxParamDspValue(ses::core::FxParam::LimCeiling, -0.3, 48000.0);
+        const float low = ses::core::fxParamDspValue(ses::core::FxParam::LimCeiling, -6.0, 48000.0);
+        QVERIFY(std::abs(high - 0.96605f) < 1e-4f); // -0.3 dBFS
+        QVERIFY(std::abs(low - 0.501187f) < 1e-4f); // -6 dBFS
+        for (int i = 0; i < 128; ++i)
+            QCOMPARE(limOut[std::size_t(i) * 2], high);
+        for (int i = 128; i < 256; ++i)
+            QCOMPARE(limOut[std::size_t(i) * 2], low); // lands exactly at 128
+    }
+
+    void automationMuteGateLandsOnExactSamples()
+    {
+        // Raw-sum plan (no mix graph): a track.mute step silences exactly at
+        // its sample and stays silent.
+        resetArena(std::vector<float>(256 * 2, 0.5f));
+        RenderPlan plan;
+        plan.sampleRate = 48000;
+        PlanClip pc;
+        pc.samples = arena.data();
+        pc.arenaFrames = 256;
+        pc.length = 256;
+        pc.gain = 1.0f;
+        pc.trackGain = 1.0f;
+        pc.muteAutomation = QVector<ses::core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 128, 1.0, QStringLiteral("step") } };
+        plan.clips.append(pc);
+
+        PlanMixer mixer;
+        std::vector<float> out(256 * 2);
+        mixer.render(plan, 0, 256, out.data());
+        for (int i = 0; i < 128; ++i)
+            QCOMPARE(out[std::size_t(i) * 2], 0.5f);
+        for (int i = 128; i < 256; ++i) {
+            QCOMPARE(out[std::size_t(i) * 2], 0.0f); // the gate lands exactly at 128
+            QCOMPARE(out[std::size_t(i) * 2 + 1], 0.0f);
+        }
+    }
+
+    void automationRendersIdenticallyOfflineAndBlock()
+    {
+        // Export == playback (DESIGN §4.7) across the whole automation
+        // surface: master.gain, ab.fader, FX params and the mute gate with
+        // exp/step/linear lanes crossing block boundaries render identical
+        // bytes for any block layout.
+        const std::vector<float> a(2048 * 2, 0.5f), b(2048 * 2, -0.25f);
+        RenderPlan plan = structuredPlan({ a, b }, { 2, 1 });
+        PlanClip& ca = plan.clips[0];
+        ca.timelineStart = 0;
+        ca.length = 1536;
+        ca.gainAutomation = QVector<ses::core::AutomationPoint>{
+            { 0, 0.25, QStringLiteral("exp") },
+            { 1536, 1.0, QStringLiteral("linear") } };
+        ca.muteAutomation = QVector<ses::core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 1200, 1.0, QStringLiteral("step") } };
+        PlanClip& cb = plan.clips[1];
+        cb.timelineStart = 256;
+        cb.length = 1024;
+        ses::core::FxSpec gainFx;
+        gainFx.kind = ses::core::FxSpec::Kind::Gain;
+        gainFx.gain = 0.5f;
+        plan.mix.busB.fx.push_back(gainFx);
+        plan.mix.busB.fxLanes.push_back(ses::core::PlanFxLane{
+            0, ses::core::FxParam::Gain,
+            QVector<ses::core::AutomationPoint>{ { 0, 0.5, QStringLiteral("step") },
+                                                { 300, 2.0, QStringLiteral("exp") },
+                                                { 900, 1.0, QStringLiteral("linear") } } });
+        plan.mix.master.gainLane = QVector<ses::core::AutomationPoint>{
+            { 0, 1.0, QStringLiteral("linear") },
+            { 2048, 0.4, QStringLiteral("linear") } };
+        plan.mix.abFaderLane = QVector<ses::core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 700, 1.0, QStringLiteral("step") } };
+
+        PlanMixer offline, manual, again;
+        offline.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        manual.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        again.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        const std::vector<float> bounce = offline.renderOffline(plan, 2048);
+        QCOMPARE(bounce.size(), std::size_t(4096));
+
+        // A deliberately odd block size (100 frames) proves the seam cannot
+        // drift: every evaluation is absolute in the sample index.
+        std::vector<float> blocks(4096, 0.0f);
+        for (std::size_t done = 0; done < 2048; done += 100) {
+            const std::size_t chunk = std::min<std::size_t>(100, 2048 - done);
+            manual.render(plan, static_cast<long long>(done), chunk, blocks.data() + done * 2);
+        }
+        for (std::size_t i = 0; i < bounce.size(); ++i)
+            QCOMPARE(blocks[i], bounce[i]);
+        QVERIFY(again.renderOffline(plan, 2048) == bounce);
+    }
+
 };
 
 QTEST_GUILESS_MAIN(TestEngineCore)

@@ -115,6 +115,60 @@ inline BiquadCoeffs biquadPeaking(double sampleRate, double freq, double gainDb,
                              1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a);
 }
 
+// ---- declared parameter ids (DESIGN §5.5, ROADMAP P4 automation) --------------------
+
+// One id per FxSpec field an automation lane may drive. `fx.<id>.<param>`
+// targets resolve to these at plan-build time (core/render/Automation.h holds
+// the declared table); the DSP-unit conversion below is the same math
+// makeFxSpec applies to static params, so an automated value and an equal
+// static value produce bit-identical coefficients.
+//
+// Declared automatable (v1): the gain-law parameters processFx consumes
+// exactly per sample. eq3 coefficients (band gains, frequencies, Q) are
+// structural in v1: biquad coefficients cannot morph per sample without
+// instability, and a block-rate morph would not land on exact samples.
+enum class FxParam : uint8_t {
+    None = 0,
+    Gain,          // "gain" insert: gain (linear)
+    CompThreshold, // "comp": thresholdDb (lane in dB)
+    CompRatio,     //       ratio
+    CompAttack,    //       attackMs
+    CompRelease,   //       releaseMs
+    CompMakeup,    //       makeupDb (lane in dB)
+    LimCeiling,    // "limiter": ceilingDb (lane in dB)
+    LimRelease,    //          releaseMs
+    LimKnee,       // derived from ceilingDb — never a lane target
+    Count
+};
+
+constexpr int kFxParams = int(FxParam::Count) - 1;
+
+// Lane-unit -> DSP-unit conversion for one declared parameter. `v` arrives
+// clamped to the parameter's declared domain (Automation.h). The formulas
+// are exactly what makeFxSpec computes for static params.
+inline float fxParamDspValue(FxParam p, double v, double sampleRate) noexcept
+{
+    switch (p) {
+    case FxParam::CompThreshold:
+    case FxParam::CompMakeup:
+    case FxParam::LimCeiling:
+        return float(std::pow(10.0, v / 20.0));
+    case FxParam::LimKnee:
+        return float(std::pow(10.0, (v - 2.0) / 20.0));
+    case FxParam::CompRatio:
+        return float(1.0 / v - 1.0);
+    case FxParam::CompAttack:
+    case FxParam::CompRelease:
+    case FxParam::LimRelease:
+        return float(std::exp(-1.0 / (v * 0.001 * sampleRate)));
+    case FxParam::Gain:
+    case FxParam::None:
+    case FxParam::Count:
+        break;
+    }
+    return float(v);
+}
+
 // ---- immutable spec -----------------------------------------------------------------
 
 // Coefficients for one insert, built off the RT thread by makeFxSpec() and
@@ -200,7 +254,7 @@ inline bool makeFxSpec(const FxInstance& fx, int sampleRate, FxSpec& out)
         spec.kind = FxSpec::Kind::Gain;
         if (!detail::numParam(p, "gain", 1.0, v) || v < 0.0 || v > 16.0)
             return false;
-        spec.gain = float(v);
+        spec.gain = fxParamDspValue(FxParam::Gain, v, double(sampleRate));
     } else if (fx.type == QLatin1String("eq3")) {
         spec.kind = FxSpec::Kind::Eq3;
         double lowDb = 0.0, midDb = 0.0, highDb = 0.0;
@@ -239,11 +293,11 @@ inline bool makeFxSpec(const FxInstance& fx, int sampleRate, FxSpec& out)
         if (!detail::poleCoef(atkMs, double(sampleRate), atk)
             || !detail::poleCoef(relMs, double(sampleRate), rel))
             return false;
-        spec.compThreshold = float(std::pow(10.0, thrDb / 20.0));
-        spec.compSlope = float(1.0 / ratio - 1.0);
-        spec.compAtkCoef = float(atk);
-        spec.compRelCoef = float(rel);
-        spec.compMakeup = float(std::pow(10.0, makeupDb / 20.0));
+        spec.compThreshold = fxParamDspValue(FxParam::CompThreshold, thrDb, double(sampleRate));
+        spec.compSlope = fxParamDspValue(FxParam::CompRatio, ratio, double(sampleRate));
+        spec.compAtkCoef = fxParamDspValue(FxParam::CompAttack, atkMs, double(sampleRate));
+        spec.compRelCoef = fxParamDspValue(FxParam::CompRelease, relMs, double(sampleRate));
+        spec.compMakeup = fxParamDspValue(FxParam::CompMakeup, makeupDb, double(sampleRate));
     } else if (fx.type == QLatin1String("limiter")) {
         spec.kind = FxSpec::Kind::Limiter;
         double ceilDb = -0.3, relMs = 50.0;
@@ -255,9 +309,9 @@ inline bool makeFxSpec(const FxInstance& fx, int sampleRate, FxSpec& out)
         double rel = 0.0;
         if (!detail::poleCoef(relMs, double(sampleRate), rel))
             return false;
-        spec.limCeiling = float(std::pow(10.0, ceilDb / 20.0));
-        spec.limKnee = float(std::pow(10.0, (ceilDb - 2.0) / 20.0));
-        spec.limRelCoef = float(rel);
+        spec.limCeiling = fxParamDspValue(FxParam::LimCeiling, ceilDb, double(sampleRate));
+        spec.limKnee = fxParamDspValue(FxParam::LimKnee, ceilDb, double(sampleRate));
+        spec.limRelCoef = fxParamDspValue(FxParam::LimRelease, relMs, double(sampleRate));
     } else {
         return false; // unknown enabled insert type: unbuildable chain
     }
@@ -268,20 +322,55 @@ inline bool makeFxSpec(const FxInstance& fx, int sampleRate, FxSpec& out)
 
 // ---- processing ---------------------------------------------------------------------
 
+// Per-sample parameter overlay (ROADMAP P4 automation). Each slot is either
+// nullptr ("use the static FxSpec field") or a pointer to `frames` DSP-unit
+// values, one per sample frame. The arrays live in the caller's preallocated
+// RT scratch and are filled from the shared automation evaluator right
+// before the insert runs — never allocated here (DESIGN §2).
+struct FxMod {
+    const float* slot[kFxParams] = {};
+
+    const float* get(FxParam p) const noexcept
+    {
+        const int i = int(p) - 1;
+        return (i >= 0 && i < kFxParams) ? slot[i] : nullptr;
+    }
+    void set(FxParam p, const float* values) noexcept
+    {
+        const int i = int(p) - 1;
+        if (i >= 0 && i < kFxParams)
+            slot[i] = values;
+    }
+    bool empty() const noexcept
+    {
+        for (int i = 0; i < kFxParams; ++i)
+            if (slot[i])
+                return false;
+        return true;
+    }
+};
+
 // Runs one insert over an interleaved stereo block, in place. Allocation-free,
 // no locks, noexcept: safe on the audio thread. `st` must be one slot's state
-// and is kept across blocks (reset() on topology change).
-inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::size_t frames) noexcept
+// and is kept across blocks (reset() on topology change). `mod` (optional)
+// overlays declared parameters per sample; nullptr keeps the exact static
+// path (bit-identical to pre-automation output).
+inline void processFx(const FxSpec& spec, FxState& st, float* interleaved,
+                      std::size_t frames, const FxMod* mod = nullptr) noexcept
 {
     switch (spec.kind) {
     case FxSpec::Kind::None:
         return;
     case FxSpec::Kind::Gain: {
+        const float* gm = mod ? mod->get(FxParam::Gain) : nullptr;
         const float g = spec.gain;
-        if (g == 1.0f)
+        if (!gm && g == 1.0f)
             return; // identity insert: keep the bits untouched
-        for (std::size_t i = 0; i < frames * 2; ++i)
-            interleaved[i] *= g;
+        for (std::size_t i = 0; i < frames; ++i) {
+            const float gv = gm ? gm[i] : g;
+            interleaved[i * 2] *= gv;
+            interleaved[i * 2 + 1] *= gv;
+        }
         return;
     }
     case FxSpec::Kind::Eq3: {
@@ -316,6 +405,13 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
     case FxSpec::Kind::Comp: {
         // Zero-lookahead feed-forward: the detector envelope (attack/release
         // one-pole) *is* the gain smoother, so the applied gain never steps.
+        // Automated threshold/ratio/timing/makeup are consumed per sample, so
+        // a step lands on its exact sample (ROADMAP P4).
+        const float* thrM = mod ? mod->get(FxParam::CompThreshold) : nullptr;
+        const float* slopeM = mod ? mod->get(FxParam::CompRatio) : nullptr;
+        const float* atkM = mod ? mod->get(FxParam::CompAttack) : nullptr;
+        const float* relM = mod ? mod->get(FxParam::CompRelease) : nullptr;
+        const float* makeupM = mod ? mod->get(FxParam::CompMakeup) : nullptr;
         float env = st.env;
         const float thr = spec.compThreshold;
         float* p = interleaved;
@@ -323,11 +419,13 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
             const float l = p[0];
             const float r = p[1];
             const float d = std::max(std::fabs(l), std::fabs(r));
-            const float coef = d > env ? spec.compAtkCoef : spec.compRelCoef;
+            const float coef = d > env ? (atkM ? atkM[i] : spec.compAtkCoef)
+                                       : (relM ? relM[i] : spec.compRelCoef);
             env = d + (env - d) * coef;
-            float g = spec.compMakeup;
-            if (env > thr)
-                g *= std::pow(env / thr, spec.compSlope);
+            const float thrI = thrM ? thrM[i] : thr;
+            float g = makeupM ? makeupM[i] : spec.compMakeup;
+            if (env > thrI)
+                g *= std::pow(env / thrI, slopeM ? slopeM[i] : spec.compSlope);
             p[0] = l * g;
             p[1] = r * g;
             p += 2;
@@ -338,6 +436,11 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
     case FxSpec::Kind::Limiter: {
         // Soft-knee peak limiter: instant attack on the released envelope,
         // quadratic blend from unity across the 2 dB knee to ceiling/level.
+        // The knee always tracks the same sample's ceiling (both arrays are
+        // filled from one lane value), so automation cannot cross the law.
+        const float* ceilM = mod ? mod->get(FxParam::LimCeiling) : nullptr;
+        const float* kneeM = mod ? mod->get(FxParam::LimKnee) : nullptr;
+        const float* relM = mod ? mod->get(FxParam::LimRelease) : nullptr;
         float env = st.env;
         const float ceil = spec.limCeiling;
         const float knee = spec.limKnee;
@@ -346,14 +449,16 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
             const float l = p[0];
             const float r = p[1];
             const float d = std::max(std::fabs(l), std::fabs(r));
-            env = d > env ? d : d + (env - d) * spec.limRelCoef;
-            if (env > knee) {
+            env = d > env ? d : d + (env - d) * (relM ? relM[i] : spec.limRelCoef);
+            const float ceilI = ceilM ? ceilM[i] : ceil;
+            const float kneeI = kneeM ? kneeM[i] : knee;
+            if (env > kneeI) {
                 float g = 1.0f;
-                if (env >= ceil) {
-                    g = ceil / env;
+                if (env >= ceilI) {
+                    g = ceilI / env;
                 } else {
-                    const float u = (env - knee) / (ceil - knee);
-                    g = 1.0f + u * u * (ceil / env - 1.0f);
+                    const float u = (env - kneeI) / (ceilI - kneeI);
+                    g = 1.0f + u * u * (ceilI / env - 1.0f);
                 }
                 p[0] = l * g;
                 p[1] = r * g;

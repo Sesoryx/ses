@@ -57,6 +57,9 @@ struct PlanClip {
     float trackGain = 1.0f;
     QVector<AutomationPoint> gainAutomation;
     QVector<AutomationPoint> panAutomation;
+    // track.mute automation (P4): a gate evaluated per sample through the
+    // shared evaluator (value >= 0.5 mutes). Empty = the static resolution.
+    QVector<AutomationPoint> muteAutomation;
     bool muted = false;
     Fade fadeIn;
     Fade fadeOut;
@@ -68,12 +71,27 @@ struct PlanClip {
     int64_t end() const { return timelineStart + length; }
 };
 
+// One automation lane attached to an insert (P4 automation): which insert in
+// the chain's fx array, which declared parameter (core::FxParam), and the
+// lane's sorted breakpoints in lane units. Filled per sample through the
+// shared evaluator (core/render/Automation.h) and converted with the one
+// DSP mapping in core/render/Fx.h.
+struct PlanFxLane {
+    uint8_t fx = 0;                // index into PlanChain::fx
+    FxParam param = FxParam::None; // declared parameter (never FxParam::LimKnee)
+    QVector<AutomationPoint> points;
+};
+
 // One insert chain with immutable coefficients (P4 slice 1). `gain` is
 // applied before the inserts. Track-bus chains carry gain 1: the static
-// track gain and its automation are already baked per clip.
+// track gain and its automation are already baked per clip. When `gainLane`
+// is non-empty it REPLACES `gain` per sample (master.gain automation; the
+// same rule as track.gain lanes replacing the static track gain).
 struct PlanChain {
     float gain = 1.0f;
+    QVector<AutomationPoint> gainLane;
     std::vector<FxSpec> fx;
+    std::vector<PlanFxLane> fxLanes;
 };
 
 // A track's sum bus: where its summed output routes for A/B auditioning
@@ -103,6 +121,9 @@ struct PlanMix {
     QVector<PlanTrackBus> tracks; // PlanClip::trackBus indexes this
     PlanChain busA, busB;         // DESIGN §4.5 bus master chains
     PlanChain master;             // MasterState: gain + soft limiter
+    // ab.fader automation (P4): non-empty lanes ARE the fader position at
+    // every sample (steps land exactly) and override the RT fader command.
+    QVector<AutomationPoint> abFaderLane;
 };
 
 // A published, deeply immutable arrangement snapshot.

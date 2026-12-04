@@ -64,6 +64,76 @@ bool waitForPlayhead(AudioDevice& dev, int64_t target)
     return false;
 }
 
+// Publishes the complete P4 mix graph (track FX chain, A/B buses, master
+// chain). With `automated` the plan also carries the declared automation
+// lanes — master.gain, ab.fader, per-insert FX params and the track.mute
+// gate — so their per-sample evaluation runs inside the callback under the
+// interposer too.
+void publishMixPlan(AudioDevice& dev, int projectRate,
+                    const std::vector<float>& tone, bool automated)
+{
+    core::RenderPlan* plan = new core::RenderPlan;
+    plan->sampleRate = projectRate;
+    plan->mix.structured = true;
+    core::PlanClip pc;
+    pc.samples = tone.data();
+    pc.arenaFrames = int64_t(tone.size() / 2);
+    pc.length = pc.arenaFrames;
+    pc.trackBus = 0;
+    plan->clips.append(pc);
+    core::PlanTrackBus track;
+    track.abRoute = 2; // both buses
+    core::FxSpec eq;
+    eq.kind = core::FxSpec::Kind::Eq3;
+    eq.eq[0] = core::biquadLowShelf(double(projectRate), 200.0, 2.0);
+    eq.eq[1] = core::biquadPeaking(double(projectRate), 1000.0, -1.5, 0.9);
+    eq.eq[2] = core::biquadHighShelf(double(projectRate), 4000.0, 1.0);
+    track.fx.push_back(eq);
+    core::FxSpec comp;
+    comp.kind = core::FxSpec::Kind::Comp;
+    comp.compAtkCoef = 0.99f;
+    comp.compRelCoef = 0.9995f;
+    track.fx.push_back(comp);
+    core::FxSpec trackGain;
+    trackGain.kind = core::FxSpec::Kind::Gain;
+    trackGain.gain = 0.9f;
+    track.fx.push_back(trackGain);
+    plan->mix.tracks.append(track);
+    core::FxSpec busEq = eq;
+    plan->mix.busB.fx.push_back(busEq);
+    core::FxSpec limiter;
+    limiter.kind = core::FxSpec::Kind::Limiter;
+    plan->mix.master.fx.push_back(limiter);
+
+    if (automated) {
+        // Every declared target that consumes per-sample scratch in the
+        // callback (PlanMixer::fillFxMods / gain / fader / gate paths).
+        plan->clips[0].muteAutomation = QVector<core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 12000, 1.0, QStringLiteral("step") },
+            { 18000, 0.0, QStringLiteral("step") } };
+        plan->mix.master.gainLane = QVector<core::AutomationPoint>{
+            { 0, 1.0, QStringLiteral("linear") },
+            { 48000, 0.5, QStringLiteral("exp") } };
+        plan->mix.abFaderLane = QVector<core::AutomationPoint>{
+            { 0, 0.0, QStringLiteral("step") },
+            { 20000, 1.0, QStringLiteral("linear") } };
+        plan->mix.tracks[0].fxLanes.push_back(core::PlanFxLane{
+            1, core::FxParam::CompThreshold,
+            QVector<core::AutomationPoint>{ { 0, -18.0, QStringLiteral("linear") },
+                                           { 24000, -6.0, QStringLiteral("exp") } } });
+        plan->mix.tracks[0].fxLanes.push_back(core::PlanFxLane{
+            2, core::FxParam::Gain,
+            QVector<core::AutomationPoint>{ { 0, 0.5, QStringLiteral("step") },
+                                           { 24000, 1.5, QStringLiteral("step") } } });
+        plan->mix.master.fxLanes.push_back(core::PlanFxLane{
+            0, core::FxParam::LimCeiling,
+            QVector<core::AutomationPoint>{ { 0, -0.3, QStringLiteral("linear") },
+                                           { 48000, -3.0, QStringLiteral("linear") } } });
+    }
+    dev.planSlot().publish(plan);
+}
+
 bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* label)
 {
     // 1 s of 0.25-amplitude tone, interleaved stereo, at the 48 kHz project rate.
@@ -91,37 +161,7 @@ bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* l
     // P4: publish the complete mix graph (track FX chain, A/B buses, master
     // chain) so the whole pipeline — not only the raw clip sum — runs inside
     // the callback under the interposer.
-    {
-        core::RenderPlan* plan = new core::RenderPlan;
-        plan->sampleRate = projectRate;
-        plan->mix.structured = true;
-        core::PlanClip pc;
-        pc.samples = tone.data();
-        pc.arenaFrames = int64_t(tone.size() / 2);
-        pc.length = pc.arenaFrames;
-        pc.trackBus = 0;
-        plan->clips.append(pc);
-        core::PlanTrackBus track;
-        track.abRoute = 2; // both buses
-        core::FxSpec eq;
-        eq.kind = core::FxSpec::Kind::Eq3;
-        eq.eq[0] = core::biquadLowShelf(double(projectRate), 200.0, 2.0);
-        eq.eq[1] = core::biquadPeaking(double(projectRate), 1000.0, -1.5, 0.9);
-        eq.eq[2] = core::biquadHighShelf(double(projectRate), 4000.0, 1.0);
-        track.fx.push_back(eq);
-        core::FxSpec comp;
-        comp.kind = core::FxSpec::Kind::Comp;
-        comp.compAtkCoef = 0.99f;
-        comp.compRelCoef = 0.9995f;
-        track.fx.push_back(comp);
-        plan->mix.tracks.append(track);
-        core::FxSpec busEq = eq;
-        plan->mix.busB.fx.push_back(busEq);
-        core::FxSpec limiter;
-        limiter.kind = core::FxSpec::Kind::Limiter;
-        plan->mix.master.fx.push_back(limiter);
-        dev.planSlot().publish(plan);
-    }
+    publishMixPlan(dev, projectRate, tone, false);
 
     // Reset before the pump starts: the very first callback (and soxr's first
     // process call) must be covered, not only the steady state.
@@ -143,6 +183,11 @@ bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* l
     dev.sendCommand({ RtCommand::SetAbMode, 1, 0, 0.0f });
     dev.sendCommand({ RtCommand::SetAbFader, 0, 0, 0.25f });
     const bool advanced = waitForPlayhead(dev, 24000); // 0.5 s of project time
+    // P4 automation: swap in a plan whose lanes drive master.gain, ab.fader,
+    // FX parameters and the track.mute gate per sample inside the callback —
+    // the fill + evaluation paths must not allocate either.
+    publishMixPlan(dev, projectRate, tone, true);
+    const bool automated = waitForPlayhead(dev, 36000); // another 0.25 s
     const uint64_t beforeStop = hooks.count();
     dev.sendCommand({ RtCommand::Stop });
     dev.stop();
@@ -156,7 +201,7 @@ bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* l
                 static_cast<unsigned long long>(allocations - beforeStop));
     if (!early)
         return false;
-    if (!advanced) {
+    if (!advanced || !automated) {
         std::fprintf(stderr, "%s: playhead did not advance (gate would be vacuous)\n", label);
         return false;
     }

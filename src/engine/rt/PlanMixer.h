@@ -18,6 +18,12 @@
 // state resets (bounded, allocation-free) when a chain's coefficient hash
 // changes, so a rebuilt-but-unchanged plan never clicks.
 //
+// P4 automation: lanes on the plan (master.gain, ab.fader, per-insert FX
+// params, per-clip track.mute) are evaluated per sample through the shared
+// evaluator in core/render/Automation.h — the same code the bounce and the
+// UI overlay call. Per-sample FX values land in preallocated scratch here
+// (kFxParams x kMaxBlockFrames), never on the heap in the callback.
+//
 // Plans with no mix graph (mix.structured == false) render as the raw clip
 // sum — the P2 behavior, kept as the unit-test path for the per-clip stage.
 
@@ -103,12 +109,22 @@ private:
     // Sums one clip into `dest` (the per-clip stage; shared by every path).
     void mixClipInto(const core::PlanClip& clip, long long playhead,
                      std::size_t frames, float* dest);
-    static void runChain(const core::PlanChain& chain, ChainState& state,
-                         float* buf, std::size_t frames) noexcept;
+    // Runs one insert chain: static or per-sample gain (gainLane), then each
+    // insert with its optional per-sample parameter overlay.
+    void runChain(const core::PlanChain& chain, ChainState& state,
+                  float* buf, std::size_t frames, long long playhead,
+                  int sampleRate) noexcept;
+    // Fills `mod` (pointers into modScratch_) from the chain's lanes for one
+    // insert. No lanes for the insert leaves `mod` empty (the static path).
+    void fillFxMods(const core::PlanChain& chain, std::size_t insert,
+                    long long playhead, std::size_t frames, int sampleRate,
+                    core::FxMod& mod) noexcept;
 
     std::vector<float> streamScratch_; // RT-owned after the ctor
     std::vector<float> trackScratch_;  // one track sum, kMaxBlockFrames stereo
     std::vector<float> busScratch_;    // bus A + bus B, kMaxBlockFrames stereo each
+    std::vector<float> modScratch_;    // kFxParams x kMaxBlockFrames per-sample FX values
+    std::vector<float> gainScratch_;   // kMaxBlockFrames per-sample chain gain
     mutable std::atomic<uint32_t> underruns_{0};
 
     ChainState trackState_[kMaxTracks];

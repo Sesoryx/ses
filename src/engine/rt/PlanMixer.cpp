@@ -112,6 +112,8 @@ PlanMixer::PlanMixer()
     : streamScratch_(kStreamScratchFrames * 2, 0.0f)
     , trackScratch_(kMaxBlockFrames * 2, 0.0f)
     , busScratch_(kMaxBlockFrames * 4, 0.0f)
+    , modScratch_(std::size_t(core::kFxParams) * kMaxBlockFrames, 0.0f)
+    , gainScratch_(kMaxBlockFrames, 0.0f)
 {
 }
 
@@ -132,8 +134,39 @@ void PlanMixer::snapAb(float x, AbMode mode) noexcept
     abMode_ = mode;
 }
 
+void PlanMixer::fillFxMods(const core::PlanChain& chain, std::size_t insert,
+                           long long playhead, std::size_t frames,
+                           int sampleRate, core::FxMod& mod) noexcept
+{
+    for (const core::PlanFxLane& lane : chain.fxLanes) {
+        if (lane.fx != insert || lane.points.isEmpty())
+            continue;
+        if (lane.param == core::FxParam::None || lane.param == core::FxParam::Count)
+            continue;
+        float* values = modScratch_.data() + (int(lane.param) - 1) * kMaxBlockFrames;
+        // The limiter knee tracks the same sample's ceiling; both arrays are
+        // filled from one lane value so automation cannot cross the law.
+        float* knee = lane.param == core::FxParam::LimCeiling
+                          ? modScratch_.data()
+                                + (int(core::FxParam::LimKnee) - 1) * kMaxBlockFrames
+                          : nullptr;
+        for (std::size_t i = 0; i < frames; ++i) {
+            double v = core::automationValueAt(
+                lane.points, 0.0, playhead + static_cast<long long>(i));
+            v = core::clampAutomationValue(core::AutomationTargetKind::Fx, lane.param, v);
+            values[i] = core::fxParamDspValue(lane.param, v, double(sampleRate));
+            if (knee)
+                knee[i] = core::fxParamDspValue(core::FxParam::LimKnee, v, double(sampleRate));
+        }
+        mod.set(lane.param, values);
+        if (knee)
+            mod.set(core::FxParam::LimKnee, knee);
+    }
+}
+
 void PlanMixer::runChain(const core::PlanChain& chain, ChainState& state,
-                         float* buf, std::size_t frames) noexcept
+                         float* buf, std::size_t frames, long long playhead,
+                         int sampleRate) noexcept
 {
     const uint64_t h = chainHash(chain);
     if (!state.seen || state.hash != h) {
@@ -142,14 +175,34 @@ void PlanMixer::runChain(const core::PlanChain& chain, ChainState& state,
         state.hash = h;
         state.seen = true;
     }
-    const float g = std::isfinite(chain.gain) ? std::max(0.0f, chain.gain) : 1.0f;
-    if (g != 1.0f) { // skip the multiply so identity chains stay bit-exact
-        for (std::size_t i = 0; i < frames * 2; ++i)
-            buf[i] *= g;
+    if (!chain.gainLane.isEmpty()) {
+        // master.gain automation (P4): the lane replaces the static gain per
+        // sample, through the shared evaluator (steps land on exact samples).
+        float* curve = gainScratch_.data();
+        for (std::size_t i = 0; i < frames; ++i) {
+            const double v = core::automationValueAt(
+                chain.gainLane, 1.0, playhead + static_cast<long long>(i));
+            curve[i] = float(core::clampAutomationValue(
+                core::AutomationTargetKind::MasterGain, core::FxParam::None, v));
+        }
+        for (std::size_t i = 0; i < frames; ++i) {
+            buf[i * 2] *= curve[i];
+            buf[i * 2 + 1] *= curve[i];
+        }
+    } else {
+        const float g = std::isfinite(chain.gain) ? std::max(0.0f, chain.gain) : 1.0f;
+        if (g != 1.0f) { // skip the multiply so identity chains stay bit-exact
+            for (std::size_t i = 0; i < frames * 2; ++i)
+                buf[i] *= g;
+        }
     }
     const std::size_t n = std::min(chain.fx.size(), kMaxFxPerChain);
-    for (std::size_t i = 0; i < n; ++i)
-        core::processFx(chain.fx[i], state.fx[i], buf, frames);
+    for (std::size_t i = 0; i < n; ++i) {
+        core::FxMod mod;
+        fillFxMods(chain, i, playhead, frames, sampleRate, mod);
+        core::processFx(chain.fx[i], state.fx[i], buf, frames,
+                        mod.empty() ? nullptr : &mod);
+    }
 }
 
 // The per-clip stage: scheduling + gain/pan/automation/fades — identical for
@@ -199,6 +252,7 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
     };
 
     if (clip.gainAutomation.isEmpty() && clip.panAutomation.isEmpty()
+        && clip.muteAutomation.isEmpty()
         && clip.fadeIn.length <= 0 && clip.fadeOut.length <= 0) {
         float leftPan = 1.0f, rightPan = 1.0f;
         samplePan(0, leftPan, rightPan);
@@ -242,7 +296,11 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
     }
     const core::FadeCurveType fadeInCurve = core::fadeCurveFromString(clip.fadeIn.curve);
     const core::FadeCurveType fadeOutCurve = core::fadeCurveFromString(clip.fadeOut.curve);
+    const bool muteLane = !clip.muteAutomation.isEmpty();
     const auto sampleGain = [&](int64_t src) -> float {
+        // track.mute gate (P4): a step lands on its exact sample (DESIGN §5.5).
+        if (muteLane && core::automationMutedAt(clip.muteAutomation, clip.timelineStart + src))
+            return 0.0f;
         const float autoGain = float(core::automationValueAt(
             clip.gainAutomation, trackGain, clip.timelineStart + src));
         return gain * (std::isfinite(autoGain) ? autoGain : 0.0f)
@@ -337,7 +395,7 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
             mixClipInto(clip, playhead, frames, sum);
             ++used;
         }
-        runChain(bus, trackState_[t], sum, frames);
+        runChain(bus, trackState_[t], sum, frames, playhead, plan.sampleRate);
         const bool toA = bus.abRoute != 1;
         const bool toB = bus.abRoute != 0;
         if (toA && toB) {
@@ -379,15 +437,40 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
         }
     }
 
-    runChain(plan.mix.busA, busState_[0], busA, frames);
-    runChain(plan.mix.busB, busState_[1], busB, frames);
+    runChain(plan.mix.busA, busState_[0], busA, frames, playhead, plan.sampleRate);
+    runChain(plan.mix.busB, busState_[1], busB, frames, playhead, plan.sampleRate);
 
     // A/B combine (DESIGN §4.5). The fader position is smoothed with a 10 ms
     // per-sample linear ramp (click suppression); the mode is an instant
-    // parameter change (a rare popover action, not fader motion).
+    // parameter change (a rare popover action, not fader motion). With an
+    // ab.fader lane on the plan the lane IS the fader position at every
+    // sample (P4 automation): steps land exactly and the command smoother is
+    // bypassed while the lane drives.
     const float rampStep = 1.0f / std::max(1.0f, 0.010f * float(plan.sampleRate));
     float x = abSmoothed_;
-    if (x == abTarget_) {
+    if (!plan.mix.abFaderLane.isEmpty()) {
+        for (std::size_t i = 0; i < frames; ++i) {
+            x = float(core::clampAutomationValue(
+                core::AutomationTargetKind::AbFader, core::FxParam::None,
+                core::automationValueAt(plan.mix.abFaderLane, 0.5,
+                                        playhead + static_cast<long long>(i))));
+            if (abMode_ == AbMode::Split) {
+                float gL = 1.0f, gR = 1.0f;
+                core::abSplitGains(x, gL, gR);
+                const float monoA = 0.5f * (busA[i * 2] + busA[i * 2 + 1]);
+                const float monoB = 0.5f * (busB[i * 2] + busB[i * 2 + 1]);
+                output[i * 2] = monoA * gL;
+                output[i * 2 + 1] = monoB * gR;
+            } else {
+                float gA = 1.0f, gB = 0.0f;
+                core::abCrossfadeGains(x, gA, gB);
+                output[i * 2] = busA[i * 2] * gA + busB[i * 2] * gB;
+                output[i * 2 + 1] = busA[i * 2 + 1] * gA + busB[i * 2 + 1] * gB;
+            }
+        }
+        // A later lane-less plan ramps on from here (click-free), and the
+        // command smoother keeps its own state meanwhile.
+    } else if (x == abTarget_) {
         if (abMode_ == AbMode::Split) {
             float gL = 1.0f, gR = 1.0f;
             core::abSplitGains(x, gL, gR);
@@ -430,7 +513,7 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
     abSmoothed_ = x;
 
     // Master chain: gain + soft limiter (MasterState).
-    runChain(plan.mix.master, masterState_, output, frames);
+    runChain(plan.mix.master, masterState_, output, frames, playhead, plan.sampleRate);
 }
 
 void PlanMixer::render(const core::RenderPlan& plan, long long playhead,

@@ -1507,6 +1507,187 @@ private slots:
         QCOMPARE(automationValueAt(empty, 0.7, 12345), 0.7);
     }
 
+    void automationStepLandsOnExactSamples()
+    {
+        // Sample-indexed golden: every point's value lands on its exact
+        // sample — including interior step boundaries (ROADMAP P4: "step
+        // lands on exact samples").
+        const QVector<AutomationPoint> stair{ AutomationPoint{ 0, 0.25, QStringLiteral("step") },
+                                              AutomationPoint{ 10, 0.5, QStringLiteral("step") },
+                                              AutomationPoint{ 20, 1.0, QStringLiteral("linear") } };
+        const struct {
+            int64_t t;
+            double value;
+        } golden[] = {
+            { -5, 0.25 },   // held before the first point
+            { 0, 0.25 },    // the first value lands exactly at sample 0
+            { 9, 0.25 },    // the step holds through sample 9
+            { 10, 0.5 },    // the change lands exactly at sample 10
+            { 19, 0.5 },
+            { 20, 1.0 },    // and this one exactly at sample 20
+            { 48000, 1.0 }, // held past the last point
+        };
+        for (const auto& g : golden)
+            QCOMPARE(automationValueAt(stair, -1.0, g.t), g.value);
+
+        // Every curve lands its right endpoint exactly — no a + (b - a)
+        // rounding drift at a breakpoint.
+        for (const char* curve : { "linear", "exp", "step" }) {
+            const QVector<AutomationPoint> seg{
+                AutomationPoint{ 0, 0.1, QString::fromLatin1(curve) },
+                AutomationPoint{ 100, 0.3, QStringLiteral("linear") }
+            };
+            QCOMPARE(automationValueAt(seg, 0.0, 0), 0.1);
+            QCOMPARE(automationValueAt(seg, 0.0, 100), 0.3);
+        }
+    }
+
+    void automationTargetsAreDeclared()
+    {
+        // The DESIGN §5.5 ParamPath vocabulary resolves exactly (P4: the
+        // declared FX, A/B and master targets).
+        QVERIFY(parseAutomationTarget(QStringLiteral("track.gain")).kind
+                == AutomationTargetKind::TrackGain);
+        QVERIFY(parseAutomationTarget(QStringLiteral("track.pan")).kind
+                == AutomationTargetKind::TrackPan);
+        QVERIFY(parseAutomationTarget(QStringLiteral("track.mute")).kind
+                == AutomationTargetKind::TrackMute);
+        QVERIFY(parseAutomationTarget(QStringLiteral("ab.fader")).kind
+                == AutomationTargetKind::AbFader);
+        QVERIFY(parseAutomationTarget(QStringLiteral("master.gain")).kind
+                == AutomationTargetKind::MasterGain);
+        const AutomationTarget fx =
+            parseAutomationTarget(QStringLiteral("fx.vox.thresholdDb"));
+        QVERIFY(fx.kind == AutomationTargetKind::Fx);
+        QCOMPARE(fx.entityId, QStringLiteral("vox"));
+        QCOMPARE(fx.param, QStringLiteral("thresholdDb"));
+
+        // Unknown or malformed paths are preserved in the model but flagged.
+        for (const char* path : { "", "track.volume", "master.volume", "fx.vox", "fx..gain",
+                                  "fx.vox.", "fx.a.b.c" }) {
+            const AutomationTarget t = parseAutomationTarget(QString::fromLatin1(path));
+            QVERIFY2(!t.known(), path);
+        }
+
+        // Declared automatable FX parameters (v1): the gain-law parameters
+        // the DSP consumes exactly per sample.
+        FxParam param = FxParam::None;
+        QVERIFY(resolveFxParam(QStringLiteral("gain"), QStringLiteral("gain"), param));
+        QVERIFY(param == FxParam::Gain);
+        QVERIFY(resolveFxParam(QStringLiteral("comp"), QStringLiteral("thresholdDb"), param));
+        QVERIFY(param == FxParam::CompThreshold);
+        QVERIFY(resolveFxParam(QStringLiteral("comp"), QStringLiteral("ratio"), param));
+        QVERIFY(param == FxParam::CompRatio);
+        QVERIFY(resolveFxParam(QStringLiteral("comp"), QStringLiteral("attackMs"), param));
+        QVERIFY(param == FxParam::CompAttack);
+        QVERIFY(resolveFxParam(QStringLiteral("comp"), QStringLiteral("releaseMs"), param));
+        QVERIFY(param == FxParam::CompRelease);
+        QVERIFY(resolveFxParam(QStringLiteral("comp"), QStringLiteral("makeupDb"), param));
+        QVERIFY(param == FxParam::CompMakeup);
+        QVERIFY(resolveFxParam(QStringLiteral("limiter"), QStringLiteral("ceilingDb"), param));
+        QVERIFY(param == FxParam::LimCeiling);
+        QVERIFY(resolveFxParam(QStringLiteral("limiter"), QStringLiteral("releaseMs"), param));
+        QVERIFY(param == FxParam::LimRelease);
+
+        // eq3 coefficients are structural (Fx.h); the knee is derived and
+        // never a lane target.
+        QVERIFY(!resolveFxParam(QStringLiteral("eq3"), QStringLiteral("lowGainDb"), param));
+        QVERIFY(!resolveFxParam(QStringLiteral("eq3"), QStringLiteral("midFreq"), param));
+        QVERIFY(!resolveFxParam(QStringLiteral("gain"), QStringLiteral("thresholdDb"), param));
+        QVERIFY(!resolveFxParam(QStringLiteral("comp"), QStringLiteral("ceilingDb"), param));
+        QVERIFY(!resolveFxParam(QStringLiteral("bogus"), QStringLiteral("gain"), param));
+    }
+
+    void automationTargetValuesAreGolden()
+    {
+        // Sample-indexed golden values per declared target: the shared
+        // evaluator plus the target's domain clamp — exactly what UI
+        // preview, the live mix and the bounce read.
+
+        // master.gain / track.gain — log-domain exp ramp (positive endpoints),
+        // clamped to the project gain range.
+        const QVector<AutomationPoint> expRamp{ AutomationPoint{ 0, 0.25, QStringLiteral("exp") },
+                                                AutomationPoint{ 100, 1.0, QStringLiteral("linear") } };
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::MasterGain, FxParam::None,
+                                      automationValueAt(expRamp, 1.0, 0)),
+                 0.25);
+        QVERIFY(std::abs(clampAutomationValue(AutomationTargetKind::MasterGain, FxParam::None,
+                                              automationValueAt(expRamp, 1.0, 50))
+                         - 0.5)
+                < 1e-12); // log-domain midpoint of 0.25 -> 1.0
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::MasterGain, FxParam::None,
+                                      automationValueAt(expRamp, 1.0, 100)),
+                 1.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::MasterGain, FxParam::None, -3.0), 0.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::MasterGain, FxParam::None, 12.0), 4.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::TrackGain, FxParam::None, 0.5), 0.5);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::TrackGain, FxParam::None, -1.0), 0.0);
+
+        // track.pan — [-1, 1].
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::TrackPan, FxParam::None, -2.0), -1.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::TrackPan, FxParam::None, 0.25), 0.25);
+
+        // track.mute — gate at >= 0.5; the step lands on its exact sample.
+        const QVector<AutomationPoint> gate{ AutomationPoint{ 0, 0.0, QStringLiteral("step") },
+                                             AutomationPoint{ 64, 1.0, QStringLiteral("step") } };
+        QVERIFY(!automationMutedAt(gate, 63));
+        QVERIFY(automationMutedAt(gate, 64));
+        QVERIFY(!automationMutedAt(QVector<AutomationPoint>{}, 0)); // empty: audible
+
+        // ab.fader — [0, 1].
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::AbFader, FxParam::None, -0.5), 0.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::AbFader, FxParam::None, 0.5), 0.5);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::AbFader, FxParam::None, 1.5), 1.0);
+
+        // FX params clamp into the same ranges makeFxSpec validates.
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::Gain, 2.5), 2.5);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::Gain, 40.0), 16.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompThreshold, 5.0), 0.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompThreshold, -200.0),
+                 -120.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompRatio, 4.0), 4.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompRatio, 0.5), 1.0);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompAttack, 0.0), 1e-3);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::LimCeiling, -0.3), -0.3);
+        QCOMPARE(clampAutomationValue(AutomationTargetKind::Fx, FxParam::CompMakeup, 6.0), 6.0);
+
+        // The DSP conversion table and makeFxSpec agree bit for bit — an
+        // automated value and the equal static param are one math (Fx.h).
+        FxInstance comp;
+        comp.id = QStringLiteral("c");
+        comp.type = QStringLiteral("comp");
+        comp.params = QJsonObject{ { QStringLiteral("thresholdDb"), -20.0 },
+                                   { QStringLiteral("ratio"), 4.0 },
+                                   { QStringLiteral("attackMs"), 1.0 },
+                                   { QStringLiteral("releaseMs"), 100.0 },
+                                   { QStringLiteral("makeupDb"), 6.0 } };
+        FxSpec spec;
+        QVERIFY(makeFxSpec(comp, 48000, spec));
+        QCOMPARE(spec.compThreshold, fxParamDspValue(FxParam::CompThreshold, -20.0, 48000.0));
+        QCOMPARE(spec.compSlope, fxParamDspValue(FxParam::CompRatio, 4.0, 48000.0));
+        QCOMPARE(spec.compAtkCoef, fxParamDspValue(FxParam::CompAttack, 1.0, 48000.0));
+        QCOMPARE(spec.compRelCoef, fxParamDspValue(FxParam::CompRelease, 100.0, 48000.0));
+        QCOMPARE(spec.compMakeup, fxParamDspValue(FxParam::CompMakeup, 6.0, 48000.0));
+        QCOMPARE(spec.compThreshold, 0.1f);  // -20 dBFS
+        QCOMPARE(spec.compSlope, -0.75f);    // ratio 4
+
+        FxInstance limiter;
+        limiter.id = QStringLiteral("l");
+        limiter.type = QStringLiteral("limiter");
+        limiter.params = QJsonObject{ { QStringLiteral("ceilingDb"), -0.3 } };
+        QVERIFY(makeFxSpec(limiter, 48000, spec));
+        QCOMPARE(spec.limCeiling, fxParamDspValue(FxParam::LimCeiling, -0.3, 48000.0));
+        QCOMPARE(spec.limKnee, fxParamDspValue(FxParam::LimKnee, -0.3, 48000.0));
+
+        FxInstance gain;
+        gain.id = QStringLiteral("g");
+        gain.type = QStringLiteral("gain");
+        gain.params = QJsonObject{ { QStringLiteral("gain"), 2.5 } };
+        QVERIFY(makeFxSpec(gain, 48000, spec));
+        QCOMPARE(spec.gain, fxParamDspValue(FxParam::Gain, 2.5, 48000.0));
+        QCOMPARE(spec.gain, 2.5f);
+    }
+
     void renderPlanBuilderBakesTrackGainAndAutomation()
     {
         const QVector<float> values{ 0.5f, 0.5f };
@@ -1539,6 +1720,83 @@ private slots:
         QCOMPARE(pc.gainAutomation[0].value, 0.1);
         QCOMPARE(pc.gainAutomation[1].value, 0.9);
         QVERIFY(pc.panAutomation.isEmpty());
+    }
+
+    void renderPlanBuilderResolvesAutomationTargets()
+    {
+        // The declared global targets (DESIGN §5.5): ab.fader, master.gain and
+        // fx.<id>.<param> resolve into the plan; track.mute bakes per clip;
+        // unknown targets and unresolvable fx paths are preserved but never
+        // resolved (ROADMAP P4 automation).
+        const QVector<float> values{ 0.5f, 0.5f };
+        MediaCache cache;
+        cache.insert(QStringLiteral("m.wav"), makeArena(values));
+
+        Project p = planProject(2);
+        FxInstance gain;
+        gain.id = QStringLiteral("gf");
+        gain.type = QStringLiteral("gain");
+        p.tracks.first().fxChain.append(gain);
+        FxInstance comp;
+        comp.id = QStringLiteral("cf");
+        comp.type = QStringLiteral("comp");
+        comp.enabled = false; // disabled: never in the audio path
+        p.tracks.first().fxChain.append(comp);
+        FxInstance busGain = gain;
+        busGain.id = QStringLiteral("bg");
+        p.ab.busB.fxChain.append(busGain);
+
+        const auto lane = [](const QString& id, const QString& target, double v) {
+            AutomationLane l;
+            l.id = id;
+            l.target = target;
+            l.points.append(AutomationPoint{ 0, v, QStringLiteral("linear") });
+            return l;
+        };
+        p.tracks.first().automation.append(lane(QStringLiteral("m"), QStringLiteral("track.mute"), 0.0));
+        p.tracks.first().automation.append(lane(QStringLiteral("f"), QStringLiteral("ab.fader"), 0.25));
+        p.tracks.first().automation.append(lane(QStringLiteral("g"), QStringLiteral("master.gain"), 0.5));
+        p.tracks.first().automation.append(lane(QStringLiteral("x"), QStringLiteral("fx.gf.gain"), 2.0));
+        p.tracks.first().automation.append(
+            lane(QStringLiteral("xb"), QStringLiteral("fx.bg.gain"), 3.0));
+        // Unresolvable or undeclared: a disabled insert, an absent fx id, an
+        // undeclared param, and an unknown ParamPath.
+        p.tracks.first().automation.append(
+            lane(QStringLiteral("y"), QStringLiteral("fx.cf.thresholdDb"), -30.0));
+        p.tracks.first().automation.append(lane(QStringLiteral("z"), QStringLiteral("fx.nope.gain"), 1.0));
+        p.tracks.first().automation.append(lane(QStringLiteral("q"), QStringLiteral("fx.gf.eq"), 1.0));
+        p.tracks.first().automation.append(
+            lane(QStringLiteral("u"), QStringLiteral("track.volume"), 1.0));
+        // First lane per destination wins: this duplicate is not resolved.
+        Track second;
+        second.id = QStringLiteral("t2");
+        second.automation.append(lane(QStringLiteral("g2"), QStringLiteral("master.gain"), 0.125));
+        p.tracks.append(second);
+
+        const RenderPlan plan = RenderPlanBuilder(&cache).build(p);
+        QCOMPARE(plan.clips.size(), 1);
+        const PlanClip& pc = plan.clips.first();
+        QCOMPARE(pc.muteAutomation.size(), 1); // track.mute bakes per clip
+        QCOMPARE(pc.muteAutomation.first().value, 0.0);
+
+        QCOMPARE(plan.mix.abFaderLane.size(), 1);
+        QCOMPARE(plan.mix.abFaderLane.first().value, 0.25);
+        QCOMPARE(plan.mix.master.gainLane.size(), 1);
+        QCOMPARE(plan.mix.master.gainLane.first().value, 0.5); // first wins
+
+        // fx.<id>.<param> resolves against the chain that owns the insert.
+        QCOMPARE(plan.mix.tracks[0].fxLanes.size(), std::size_t(1));
+        const PlanFxLane& trackLane = plan.mix.tracks[0].fxLanes.front();
+        QCOMPARE(int(trackLane.fx), 0); // the first (only) plan insert
+        QVERIFY(trackLane.param == FxParam::Gain);
+        QCOMPARE(trackLane.points.size(), 1);
+        QCOMPARE(trackLane.points.first().value, 2.0);
+        QCOMPARE(plan.mix.busB.fxLanes.size(), std::size_t(1));
+        QVERIFY(plan.mix.busB.fxLanes.front().param == FxParam::Gain);
+        QCOMPARE(plan.mix.busB.fxLanes.front().points.first().value, 3.0);
+        QVERIFY(plan.mix.busA.fxLanes.empty());
+        QVERIFY(plan.mix.master.fxLanes.empty()); // the built-in limiter has no fx id
+        QVERIFY(plan.mix.valid);
     }
 
     void renderPlanBuilderSortsClipsAndDedupesArenas()

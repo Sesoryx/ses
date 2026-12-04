@@ -7,6 +7,8 @@
 
 #include "core/render/RenderPlanBuilder.h"
 
+#include "core/render/Automation.h"
+
 #include <QFileInfo>
 #include <QSet>
 
@@ -43,20 +45,30 @@ QVector<AutomationPoint> bakeLane(const AutomationLane* lane)
 // form. Returns false when the chain is unbuildable (unknown enabled type,
 // invalid coefficients, or more inserts than the RT scratch holds) — the
 // caller then marks the whole plan invalid rather than applying part of it.
-bool buildChain(const QVector<FxInstance>& chain, float gain, int sampleRate, PlanChain& out)
+// `indexMap` (optional) records where each model insert landed in out.fx
+// (-1 for a disabled insert, which is not in the audio path) so automation
+// lanes can address "fx.<id>.<param>" by FxInstance id.
+bool buildChain(const QVector<FxInstance>& chain, float gain, int sampleRate,
+                PlanChain& out, QVector<int>* indexMap = nullptr)
 {
     if (!std::isfinite(gain) || gain < 0.0f)
         return false;
     out.gain = gain;
     out.fx.clear();
-    for (const FxInstance& fx : chain) {
+    if (indexMap)
+        indexMap->fill(-1, chain.size());
+    for (int i = 0; i < chain.size(); ++i) {
+        const FxInstance& fx = chain[i];
         if (out.fx.size() >= PlanMix::kMaxFxPerChain)
             return false;
         FxSpec spec;
         if (!makeFxSpec(fx, sampleRate, spec))
             return false;
-        if (spec.kind != FxSpec::Kind::None) // disabled inserts are not in the path
+        if (spec.kind != FxSpec::Kind::None) { // disabled inserts are not in the path
+            if (indexMap)
+                (*indexMap)[i] = int(out.fx.size());
             out.fx.push_back(spec);
+        }
     }
     return true;
 }
@@ -93,7 +105,13 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
     QSet<QString> seenPaths;
     QSet<QString> seenStreams;
 
-    for (const Track& track : project.tracks) {
+    // Model-insert → plan-insert maps (P4 automation): recorded while each
+    // chain freezes so "fx.<id>.<param>" lanes can address their insert.
+    QVector<QVector<int>> trackMaps(project.tracks.size());
+    QVector<int> busAMap, busBMap;
+
+    for (int trackIdx = 0; trackIdx < project.tracks.size(); ++trackIdx) {
+        const Track& track = project.tracks[trackIdx];
         const bool audible = plan.trackAudible(track);
         // One track bus per track (P4). Index order is the track order; the
         // mixer's fixed capacity is honest about overflow: tracks beyond
@@ -103,13 +121,15 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
         PlanTrackBus trackBus;
         trackBus.gain = 1.0f; // track gain/automation are baked per clip
         trackBus.abRoute = routeFor(track);
-        if (!buildChain(track.fxChain, 1.0f, plan.sampleRate, trackBus))
+        if (!buildChain(track.fxChain, 1.0f, plan.sampleRate, trackBus, &trackMaps[trackIdx]))
             valid = false; // unbuildable chain: the plan is rejected wholesale
         plan.mix.tracks.append(trackBus);
         const QVector<AutomationPoint> trackGainLane =
             bakeLane(laneFor(track, QStringLiteral("track.gain")));
         const QVector<AutomationPoint> trackPanLane =
             bakeLane(laneFor(track, QStringLiteral("track.pan")));
+        const QVector<AutomationPoint> trackMuteLane =
+            bakeLane(laneFor(track, QStringLiteral("track.mute")));
         for (const Clip& clip : track.clips) {
             if (!audible || clip.muted || clip.length <= 0)
                 continue;
@@ -134,10 +154,11 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
             // Per-track stage (DESIGN §4.2): bake the static gain/pan and the
             // track.gain/track.pan automation lanes onto every clip.
             const auto fillTrackStage =
-                [&trackIndex, &trackGainLane, &trackPanLane](PlanClip& pc, const Track& track) {
+                [&trackIndex, &trackGainLane, &trackPanLane, &trackMuteLane](PlanClip& pc, const Track& track) {
                 pc.trackGain = float(track.gain);
                 pc.gainAutomation = trackGainLane;
                 pc.panAutomation = trackPanLane;
+                pc.muteAutomation = trackMuteLane;
                 // Overflow tracks (beyond the mixer's fixed capacity) take
                 // the loose path: both buses, no track FX — never silent.
                 pc.trackBus = trackIndex < PlanMix::kMaxTracks ? trackIndex : -1;
@@ -209,9 +230,9 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
                      });
 
     // P4 slice 1: the A/B bus chains and the master chain (DESIGN §4.5).
-    if (!buildChain(project.ab.busA.fxChain, float(project.ab.busA.gain), plan.sampleRate, plan.mix.busA))
+    if (!buildChain(project.ab.busA.fxChain, float(project.ab.busA.gain), plan.sampleRate, plan.mix.busA, &busAMap))
         valid = false;
-    if (!buildChain(project.ab.busB.fxChain, float(project.ab.busB.gain), plan.sampleRate, plan.mix.busB))
+    if (!buildChain(project.ab.busB.fxChain, float(project.ab.busB.gain), plan.sampleRate, plan.mix.busB, &busBMap))
         valid = false;
     // Master = gain + the soft limiter from MasterState (P4 master chain).
     if (!buildChain({}, float(project.master.gain), plan.sampleRate, plan.mix.master))
@@ -229,6 +250,78 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
     plan.mix.valid = valid;
     if (ok)
         *ok = valid;
+
+    // P4 automation: resolve the global ParamPath targets (DESIGN §5.5) —
+    // ab.fader, master.gain and fx.<id>.<param>. Lanes live on tracks, so
+    // every track is scanned in track order and the FIRST lane per
+    // destination wins (deterministic). Unknown targets and targets that
+    // resolve to nothing (absent fx id, disabled insert, undeclared param)
+    // are preserved in the model but never resolved into the plan.
+    const auto resolveFxInsert = [&](const QString& id, const QString& param,
+                                     PlanChain*& chainOut, int& insertOut,
+                                     FxParam& paramOut) -> bool {
+        const auto inChain = [&](const QVector<FxInstance>& items, const QVector<int>& map,
+                                 PlanChain& chain) -> bool {
+            for (int mi = 0; mi < items.size(); ++mi) {
+                if (items[mi].id != id)
+                    continue;
+                const int insert = map[mi];
+                if (insert < 0)
+                    return false; // disabled insert: not in the audio path
+                if (!resolveFxParam(items[mi].type, param, paramOut))
+                    return false; // param is not declared automatable
+                chainOut = &chain;
+                insertOut = insert;
+                return true;
+            }
+            return false;
+        };
+        for (int ti = 0; ti < project.tracks.size(); ++ti) {
+            if (inChain(project.tracks[ti].fxChain, trackMaps[ti], plan.mix.tracks[ti]))
+                return true;
+        }
+        if (inChain(project.ab.busA.fxChain, busAMap, plan.mix.busA))
+            return true;
+        return inChain(project.ab.busB.fxChain, busBMap, plan.mix.busB);
+    };
+
+    for (const Track& track : project.tracks) {
+        for (const AutomationLane& lane : track.automation) {
+            const AutomationTarget target = parseAutomationTarget(lane.target);
+            if (!target.known())
+                continue; // preserved in the JSON, never resolved (DESIGN §11.2)
+            const QVector<AutomationPoint> points = bakeLane(&lane);
+            if (points.isEmpty())
+                continue; // an empty lane is "no automation"
+            switch (target.kind) {
+            case AutomationTargetKind::AbFader:
+                if (plan.mix.abFaderLane.isEmpty())
+                    plan.mix.abFaderLane = points;
+                break;
+            case AutomationTargetKind::MasterGain:
+                if (plan.mix.master.gainLane.isEmpty())
+                    plan.mix.master.gainLane = points;
+                break;
+            case AutomationTargetKind::Fx: {
+                PlanChain* chain = nullptr;
+                int insert = -1;
+                FxParam param = FxParam::None;
+                if (!resolveFxInsert(target.entityId, target.param, chain, insert, param))
+                    break;
+                const auto& lanes = chain->fxLanes;
+                const bool duplicate = std::any_of(
+                    lanes.begin(), lanes.end(), [&](const PlanFxLane& l) {
+                        return l.fx == uint8_t(insert) && l.param == param;
+                    });
+                if (!duplicate)
+                    chain->fxLanes.push_back(PlanFxLane{ uint8_t(insert), param, points });
+                break;
+            }
+            default:
+                break; // track.* targets are baked per clip above
+            }
+        }
+    }
 
     plan.bufferRefs = std::move(refs);
     plan.streamRefs = std::move(streamRefs);
