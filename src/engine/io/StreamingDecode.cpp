@@ -69,6 +69,7 @@ struct StreamingDecoder::Impl {
     Resampler rs;
     std::vector<float> native; // ma stereo chunk or sndfile native chunk
     std::vector<float> convScratch;
+    std::vector<float> stereoScratch;
     std::vector<float> staging; // converted output waiting to be delivered
     std::size_t stagingOff = 0;
     bool flushing = false; // native EOF reached, resampler tail being drained
@@ -336,7 +337,8 @@ std::size_t StreamingDecoder::readFrames(float* out, std::size_t maxFrames)
                 }
                 continue;
             }
-            std::vector<float> stereo(std::size_t(got) * 2);
+            std::vector<float>& stereo = im.stereoScratch;
+            stereo.resize(std::size_t(got) * 2);
             const int ch = im.sfChannels;
             for (sf_count_t i = 0; i < got; ++i) {
                 const float left = ch == 1 ? im.native[std::size_t(i)]

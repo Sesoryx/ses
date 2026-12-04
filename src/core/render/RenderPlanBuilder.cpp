@@ -105,6 +105,10 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
         if (!buildChain(track.fxChain, 1.0f, plan.sampleRate, trackBus))
             valid = false; // unbuildable chain: the plan is rejected wholesale
         plan.mix.tracks.append(trackBus);
+        const QVector<AutomationPoint> trackGainLane =
+            bakeLane(laneFor(track, QStringLiteral("track.gain")));
+        const QVector<AutomationPoint> trackPanLane =
+            bakeLane(laneFor(track, QStringLiteral("track.pan")));
         for (const Clip& clip : track.clips) {
             if (!audible || clip.muted || clip.length <= 0)
                 continue;
@@ -128,10 +132,11 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
                 streamMedia = streamingCache_->find(media->path);
             // Per-track stage (DESIGN §4.2): bake the static gain/pan and the
             // track.gain/track.pan automation lanes onto every clip.
-            const auto fillTrackStage = [&trackIndex](PlanClip& pc, const Track& track) {
+            const auto fillTrackStage =
+                [&trackIndex, &trackGainLane, &trackPanLane](PlanClip& pc, const Track& track) {
                 pc.trackGain = float(track.gain);
-                pc.gainAutomation = bakeLane(laneFor(track, QStringLiteral("track.gain")));
-                pc.panAutomation = bakeLane(laneFor(track, QStringLiteral("track.pan")));
+                pc.gainAutomation = trackGainLane;
+                pc.panAutomation = trackPanLane;
                 // Overflow tracks (beyond the mixer's fixed capacity) take
                 // the loose path: both buses, no track FX — never silent.
                 pc.trackBus = trackIndex < PlanMix::kMaxTracks ? trackIndex : -1;

@@ -19,12 +19,13 @@ namespace {
 // Per-sample fade multiplier for a clip at source frame `src` (absolute
 // within the clip window). Both fades evaluate the shared core curve math, so
 // playback and bounce agree exactly (DESIGN §4.6/§4.7).
-inline float fadeGainAt(const core::PlanClip& clip, int64_t src) noexcept
+inline float fadeGainAt(const core::PlanClip& clip, int64_t src,
+                        core::FadeCurveType inCurve, core::FadeCurveType outCurve) noexcept
 {
     float g = 1.0f;
     if (clip.fadeIn.length > 0 && src < clip.fadeIn.length) {
         const double p = double(src) / double(clip.fadeIn.length);
-        g *= float(core::fadeInGain(core::fadeCurveFromString(clip.fadeIn.curve), p));
+        g *= float(core::fadeInGain(inCurve, p));
     }
     if (clip.fadeOut.length > 0) {
         // fromEnd counts the frames still to play after this one; p=1 at the
@@ -33,7 +34,7 @@ inline float fadeGainAt(const core::PlanClip& clip, int64_t src) noexcept
         const int64_t fromEnd = clip.length - 1 - src;
         if (fromEnd >= 0 && fromEnd < clip.fadeOut.length) {
             const double p = 1.0 - double(fromEnd) / double(clip.fadeOut.length);
-            g *= float(core::fadeOutGain(core::fadeCurveFromString(clip.fadeOut.curve), p));
+            g *= float(core::fadeOutGain(outCurve, p));
         }
     }
     return g;
@@ -184,6 +185,8 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
     const float gain = std::isfinite(clip.gain) ? clip.gain : 0.0f;
     const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
     const float trackGain = std::isfinite(clip.trackGain) ? clip.trackGain : 0.0f;
+    const core::FadeCurveType fadeInCurve = core::fadeCurveFromString(clip.fadeIn.curve);
+    const core::FadeCurveType fadeOutCurve = core::fadeCurveFromString(clip.fadeOut.curve);
     // Per-sample track stage (DESIGN §4.2/§4.6): clip gain x the
     // track.gain automation (fallback: static track gain) x fades; pan
     // likewise from track.pan automation. Stateless, allocation-free;
@@ -192,7 +195,8 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
     const auto sampleGain = [&](int64_t src) -> float {
         const float autoGain = float(core::automationValueAt(
             clip.gainAutomation, trackGain, clip.timelineStart + src));
-        return gain * (std::isfinite(autoGain) ? autoGain : 0.0f) * fadeGainAt(clip, src);
+        return gain * (std::isfinite(autoGain) ? autoGain : 0.0f)
+            * fadeGainAt(clip, src, fadeInCurve, fadeOutCurve);
     };
     const auto samplePan = [&](int64_t src, float& leftPan, float& rightPan) {
         const float autoPan = float(core::automationValueAt(
@@ -293,10 +297,16 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
         runChain(bus, trackState_[t], sum, frames);
         const bool toA = bus.abRoute != 1;
         const bool toB = bus.abRoute != 0;
-        for (std::size_t i = 0; i < frames * 2; ++i) {
-            if (toA)
+        if (toA && toB) {
+            for (std::size_t i = 0; i < frames * 2; ++i) {
                 busA[i] += sum[i];
-            if (toB)
+                busB[i] += sum[i];
+            }
+        } else if (toA) {
+            for (std::size_t i = 0; i < frames * 2; ++i)
+                busA[i] += sum[i];
+        } else if (toB) {
+            for (std::size_t i = 0; i < frames * 2; ++i)
                 busB[i] += sum[i];
         }
     }
