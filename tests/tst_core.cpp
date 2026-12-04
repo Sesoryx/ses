@@ -10,6 +10,7 @@
 #include "core/persistence/Settings.h"
 #include "core/render/Automation.h"
 #include "core/render/FadeCurve.h"
+#include "core/render/Fx.h"
 #include "core/render/RenderPlan.h"
 #include "core/render/RenderPlanBuilder.h"
 
@@ -1558,6 +1559,256 @@ private slots:
         QVERIFY(plan.clips[0].timelineStart < plan.clips[1].timelineStart);
         // Both clips share one arena: the plan must hold exactly one reference.
         QCOMPARE(plan.bufferRefs.size(), std::size_t(1));
+    }
+
+    // ---- P4 slice 1: FX inserts + mix graph ------------------------------------------
+
+    void fxSpecBuildsDefaultsAndRejectsInvalidCoefficients()
+    {
+        FxSpec spec;
+
+        // An empty params object builds with documented defaults — the DESIGN
+        // §5 example insert is exactly this shape.
+        FxInstance gain;
+        gain.id = QStringLiteral("g");
+        gain.type = QStringLiteral("gain");
+        QVERIFY(makeFxSpec(gain, 48000, spec));
+        QVERIFY(spec.kind == FxSpec::Kind::Gain);
+        QCOMPARE(spec.gain, 1.0f);
+
+        FxInstance comp;
+        comp.type = QStringLiteral("comp");
+        QVERIFY(makeFxSpec(comp, 48000, spec));
+        QVERIFY(spec.kind == FxSpec::Kind::Comp);
+
+        FxInstance eq;
+        eq.type = QStringLiteral("eq3");
+        QVERIFY(makeFxSpec(eq, 48000, spec));
+        QVERIFY(spec.kind == FxSpec::Kind::Eq3);
+
+        FxInstance lim;
+        lim.type = QStringLiteral("limiter");
+        QVERIFY(makeFxSpec(lim, 48000, spec));
+        QVERIFY(spec.kind == FxSpec::Kind::Limiter);
+
+        // A disabled insert is not in the audio path: it builds as None.
+        FxInstance off;
+        off.type = QStringLiteral("reverb");
+        off.enabled = false;
+        QVERIFY(makeFxSpec(off, 48000, spec));
+        QVERIFY(spec.kind == FxSpec::Kind::None);
+
+        // Unknown enabled type, non-numeric params, out-of-range params and a
+        // bad sample rate are all unbuildable — never a silent default.
+        FxInstance unknown;
+        unknown.type = QStringLiteral("reverb");
+        QVERIFY(!makeFxSpec(unknown, 48000, spec));
+        QVERIFY(!makeFxSpec(gain, 0, spec));
+
+        FxInstance badRatio;
+        badRatio.type = QStringLiteral("comp");
+        badRatio.params = QJsonObject{ { QStringLiteral("ratio"), 0.5 } };
+        QVERIFY(!makeFxSpec(badRatio, 48000, spec));
+
+        FxInstance textGain;
+        textGain.type = QStringLiteral("gain");
+        textGain.params = QJsonObject{ { QStringLiteral("gain"), QStringLiteral("loud") } };
+        QVERIFY(!makeFxSpec(textGain, 48000, spec));
+
+        FxInstance nanGain;
+        nanGain.type = QStringLiteral("gain");
+        nanGain.params = QJsonObject{ { QStringLiteral("gain"),
+                                        std::numeric_limits<double>::quiet_NaN() } };
+        QVERIFY(!makeFxSpec(nanGain, 48000, spec));
+
+        FxInstance badFreq;
+        badFreq.type = QStringLiteral("eq3");
+        badFreq.params = QJsonObject{ { QStringLiteral("lowFreq"), 30000.0 } }; // >= nyquist
+        QVERIFY(!makeFxSpec(badFreq, 48000, spec));
+
+        FxInstance badCeiling;
+        badCeiling.type = QStringLiteral("limiter");
+        badCeiling.params = QJsonObject{ { QStringLiteral("ceilingDb"), 3.0 } }; // > 0 dBFS
+        QVERIFY(!makeFxSpec(badCeiling, 48000, spec));
+
+        // A rejected build never partially mutates the caller's spec.
+        FxSpec frozen;
+        frozen.kind = FxSpec::Kind::Gain;
+        frozen.gain = 0.25f;
+        QVERIFY(!makeFxSpec(badRatio, 48000, frozen));
+        QCOMPARE(frozen.gain, 0.25f);
+        QVERIFY(frozen.kind == FxSpec::Kind::Gain);
+    }
+
+    void fxGainEqCompLimiterProcessDspMath()
+    {
+        // Gain scales both channels.
+        FxSpec gain;
+        gain.kind = FxSpec::Kind::Gain;
+        gain.gain = 0.5f;
+        FxState st;
+        float gbuf[4] = { 1.0f, -2.0f, 0.5f, 0.25f };
+        processFx(gain, st, gbuf, 2);
+        QCOMPARE(gbuf[0], 0.5f);
+        QCOMPARE(gbuf[1], -1.0f);
+        QCOMPARE(gbuf[2], 0.25f);
+        QCOMPARE(gbuf[3], 0.125f);
+
+        // EQ3 at 0 dB on every band is the identity (RBJ shelves/peak
+        // normalize to b == a at unity gain).
+        FxInstance eqFx;
+        eqFx.type = QStringLiteral("eq3");
+        FxSpec eq;
+        QVERIFY(makeFxSpec(eqFx, 48000, eq));
+        std::vector<float> tone(256 * 2), copy;
+        for (std::size_t i = 0; i < 256; ++i) {
+            const float v = float(std::sin(2.0 * M_PI * 1000.0 * double(i) / 48000.0));
+            tone[i * 2] = v;
+            tone[i * 2 + 1] = v;
+        }
+        copy = tone;
+        FxState eqState;
+        processFx(eq, eqState, tone.data(), 256);
+        // Bit-exact: a 0 dB band is an identity insert and is skipped rather
+        // than rounded through the recurrence.
+        for (std::size_t i = 0; i < tone.size(); ++i)
+            QCOMPARE(tone[i], copy[i]);
+
+        // Compressor (zero-lookahead): DC 1.0 settles at
+        // thr·(level/thr)^(1/ratio) — sample-indexed and reproducible.
+        FxInstance compFx;
+        compFx.type = QStringLiteral("comp");
+        compFx.params = QJsonObject{ { QStringLiteral("thresholdDb"), -6.0 },
+                                     { QStringLiteral("ratio"), 4.0 },
+                                     { QStringLiteral("attackMs"), 1.0 },
+                                     { QStringLiteral("releaseMs"), 50.0 } };
+        FxSpec comp;
+        QVERIFY(makeFxSpec(compFx, 48000, comp));
+        std::vector<float> dc(48000 * 2, 1.0f);
+        FxState compState;
+        processFx(comp, compState, dc.data(), 48000);
+        const double thr = std::pow(10.0, -6.0 / 20.0);
+        const double compExpected = thr * std::pow(1.0 / thr, 1.0 / 4.0);
+        QVERIFY(std::fabs(dc[47999 * 2] - compExpected) < 1e-3);
+        QVERIFY(std::fabs(dc[47999 * 2 + 1] - compExpected) < 1e-3);
+
+        // Master soft limiter: hot DC settles exactly at the ceiling;
+        // content below the knee passes bit-exact (golden renders stay put).
+        FxInstance limFx;
+        limFx.type = QStringLiteral("limiter");
+        FxSpec lim;
+        QVERIFY(makeFxSpec(limFx, 48000, lim));
+        std::vector<float> hot(48000 * 2, 1.0f);
+        FxState limState;
+        processFx(lim, limState, hot.data(), 48000);
+        const double ceiling = std::pow(10.0, -0.3 / 20.0);
+        QVERIFY(std::fabs(hot[47999 * 2] - ceiling) < 1e-3);
+        QVERIFY(std::fabs(hot[47999 * 2 + 1] - ceiling) < 1e-3);
+        std::vector<float> quiet(256 * 2, 0.25f);
+        FxState quietState;
+        processFx(lim, quietState, quiet.data(), 256);
+        QCOMPARE(quiet[0], 0.25f);
+        QCOMPARE(quiet[255 * 2], 0.25f);
+    }
+
+    void abGainCurvesHoldConstantPower()
+    {
+        // Endpoints snap exactly so A-only/B-only are bit-precise.
+        float gA = 0.0f, gB = 0.0f;
+        abCrossfadeGains(0.0f, gA, gB);
+        QCOMPARE(gA, 1.0f);
+        QCOMPARE(gB, 0.0f);
+        abCrossfadeGains(1.0f, gA, gB);
+        QCOMPARE(gA, 0.0f);
+        QCOMPARE(gB, 1.0f);
+        // Equal power everywhere between: gA² + gB² == 1.
+        for (int i = 0; i <= 1000; ++i) {
+            abCrossfadeGains(float(i) / 1000.0f, gA, gB);
+            QVERIFY(std::fabs(gA * gA + gB * gB - 1.0f) < 1e-5f);
+        }
+
+        // Split balance: full level in each ear at center (DESIGN §4.5).
+        float gL = 0.0f, gR = 0.0f;
+        abSplitGains(0.0f, gL, gR);
+        QCOMPARE(gL, 1.0f);
+        QCOMPARE(gR, 0.0f);
+        abSplitGains(0.5f, gL, gR);
+        QCOMPARE(gL, 1.0f);
+        QCOMPARE(gR, 1.0f);
+        abSplitGains(1.0f, gL, gR);
+        QCOMPARE(gL, 0.0f);
+        QCOMPARE(gR, 1.0f);
+    }
+
+    void builderEmitsMixGraphAndRejectsInvalidChains()
+    {
+        const QVector<float> values{ 0.5f, 0.5f };
+        MediaCache cache;
+        cache.insert(QStringLiteral("m.wav"), makeArena(values));
+
+        Project p = planProject(2);
+        Track& t1 = p.tracks.first();
+        t1.abRouting = QStringLiteral("B");
+        FxInstance trackFx;
+        trackFx.id = QStringLiteral("fx1");
+        trackFx.type = QStringLiteral("gain");
+        trackFx.params = QJsonObject{ { QStringLiteral("gain"), 0.5 } };
+        t1.fxChain.append(trackFx);
+
+        Track t2 = t1;
+        t2.id = QStringLiteral("t2");
+        t2.abRouting = QStringLiteral("A");
+        t2.fxChain.clear();
+        t2.clips.clear();
+        Clip c2 = t1.clips.first();
+        c2.id = QStringLiteral("c2");
+        t2.clips.append(c2);
+        p.tracks.append(t2);
+
+        p.ab.busB.gain = 0.75;
+        FxInstance busFx;
+        busFx.id = QStringLiteral("eqB");
+        busFx.type = QStringLiteral("eq3");
+        p.ab.busB.fxChain.append(busFx);
+        p.master.gain = 0.9;
+
+        bool ok = false;
+        const RenderPlan plan = RenderPlanBuilder(&cache).build(p, &ok);
+        QVERIFY(ok);
+        QVERIFY(plan.mix.valid);
+        QVERIFY(plan.mix.structured);
+
+        // Per-track buses: routing, FX coefficients, and clip binding.
+        QCOMPARE(plan.mix.tracks.size(), 2);
+        QCOMPARE(plan.mix.tracks[0].abRoute, uint8_t(1)); // "B"
+        QCOMPARE(plan.mix.tracks[1].abRoute, uint8_t(0)); // "A"
+        QCOMPARE(plan.mix.tracks[0].fx.size(), std::size_t(1));
+        QVERIFY(plan.mix.tracks[0].fx[0].kind == FxSpec::Kind::Gain);
+        QCOMPARE(plan.mix.tracks[0].fx[0].gain, 0.5f);
+        QCOMPARE(plan.mix.tracks[0].gain, 1.0f); // track gain stays baked per clip
+        QCOMPARE(plan.clips.size(), 2);
+        QCOMPARE(plan.clips[0].trackBus, 0);
+        QCOMPARE(plan.clips[1].trackBus, 1);
+
+        // Bus chains + master chain (gain + soft limiter).
+        QCOMPARE(plan.mix.busB.gain, 0.75f);
+        QCOMPARE(plan.mix.busB.fx.size(), std::size_t(1));
+        QCOMPARE(plan.mix.busA.fx.size(), std::size_t(0));
+        QCOMPARE(plan.mix.master.gain, 0.9f);
+        QCOMPARE(plan.mix.master.fx.size(), std::size_t(1));
+        QVERIFY(plan.mix.master.fx[0].kind == FxSpec::Kind::Limiter);
+
+        // One invalid insert rejects the whole plan — never a partial chain.
+        Project bad = p;
+        FxInstance broken;
+        broken.id = QStringLiteral("bad");
+        broken.type = QStringLiteral("comp");
+        broken.params = QJsonObject{ { QStringLiteral("ratio"), 0.5 } };
+        bad.tracks.first().fxChain.append(broken);
+        bool ok2 = true;
+        const RenderPlan rejected = RenderPlanBuilder(&cache).build(bad, &ok2);
+        QVERIFY(!ok2);
+        QVERIFY(!rejected.mix.valid);
     }
 };
 

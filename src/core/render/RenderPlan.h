@@ -22,12 +22,14 @@
 #include "core/media/AudioBuffer.h"
 #include "core/media/StreamingRing.h"
 #include "core/model/Project.h"
+#include "core/render/Fx.h"
 
 #include <QString>
 #include <QVector>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -58,8 +60,49 @@ struct PlanClip {
     bool muted = false;
     Fade fadeIn;
     Fade fadeOut;
+    // P4 mix graph: index into RenderPlan::mix::tracks (the clip's track
+    // bus). -1 (or out of range) means "loose": the clip sums into both
+    // buses with no track FX chain. Plans without a mix graph ignore this.
+    int trackBus = -1;
 
     int64_t end() const { return timelineStart + length; }
+};
+
+// One insert chain with immutable coefficients (P4 slice 1). `gain` is
+// applied before the inserts. Track-bus chains carry gain 1: the static
+// track gain and its automation are already baked per clip.
+struct PlanChain {
+    float gain = 1.0f;
+    std::vector<FxSpec> fx;
+};
+
+// A track's sum bus: where its summed output routes for A/B auditioning
+// (DESIGN §4.5). abRoute: 0 = A, 1 = B, 2 = both (Track::abRouting).
+struct PlanTrackBus : PlanChain {
+    uint8_t abRoute = 2;
+};
+
+// The complete mix graph (P4): per-track buses → bus A/B chains → A/B
+// crossfade or split → master gain + soft limiter. Deeply immutable after
+// publication; the fader position and mode are RT parameter commands, not
+// plan state.
+struct PlanMix {
+    // Fixed mixer capacity (RT scratch is preallocated to these).
+    static constexpr int kMaxTracks = 32;
+    static constexpr int kMaxFxPerChain = 8;
+
+    // False for hand-built plans with no mix graph: those render as the raw
+    // clip sum (the P2 behavior, kept as the unit-test/legacy path). The
+    // RenderPlanBuilder always emits a structured graph.
+    bool structured = false;
+    // False when any chain failed to build (invalid coefficients). Such a
+    // plan must not be published: the last valid plan stays audible
+    // (ROADMAP §5.1). The builder also reports this through build(ok).
+    bool valid = true;
+
+    QVector<PlanTrackBus> tracks; // PlanClip::trackBus indexes this
+    PlanChain busA, busB;         // DESIGN §4.5 bus master chains
+    PlanChain master;             // MasterState: gain + soft limiter
 };
 
 // A published, deeply immutable arrangement snapshot.
@@ -83,6 +126,9 @@ struct RenderPlan {
     std::vector<std::shared_ptr<const AudioBuffer>> bufferRefs;
     // GUI-side streaming-ring holders, same lifetime as bufferRefs.
     std::vector<std::shared_ptr<StreamingRing>> streamRefs;
+
+    // P4 mix graph (see PlanMix above).
+    PlanMix mix;
 
     bool empty() const { return clips.isEmpty(); }
 };

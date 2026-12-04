@@ -62,17 +62,28 @@ public:
         st.loopEnd = end;
     }
     void setAbFader(double x) override { abFader = x; }
+    void setAbMode(bool split) override { abSplit = split; }
     ses::engine::TransportState state() const override
     {
         return online ? st : ses::engine::TransportState{};
     }
     bool nextTelemetry(ses::engine::Telemetry&) override { return false; }
     bool nextDeviceEvent(ses::engine::DeviceEvent&) override { return false; }
-    void publishPlan(ses::core::RenderPlan* plan) override { delete plan; }
+    void publishPlan(ses::core::RenderPlan* plan) override
+    {
+        if (plan) {
+            ++publishedPlans;
+            publishedValid = plan->mix.valid;
+        }
+        delete plan;
+    }
     void reclaimPlans() override {}
 
     bool online = true;
     double abFader = 0.5;
+    bool abSplit = false;
+    int publishedPlans = 0;
+    bool publishedValid = true;
     ses::engine::TransportState st;
 };
 

@@ -22,6 +22,7 @@
 
 
 using namespace ses::engine;
+namespace core = ses::core;
 
 namespace {
 
@@ -87,6 +88,41 @@ bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* l
         return false;
     }
 
+    // P4: publish the complete mix graph (track FX chain, A/B buses, master
+    // chain) so the whole pipeline — not only the raw clip sum — runs inside
+    // the callback under the interposer.
+    {
+        core::RenderPlan* plan = new core::RenderPlan;
+        plan->sampleRate = projectRate;
+        plan->mix.structured = true;
+        core::PlanClip pc;
+        pc.samples = tone.data();
+        pc.arenaFrames = int64_t(tone.size() / 2);
+        pc.length = pc.arenaFrames;
+        pc.trackBus = 0;
+        plan->clips.append(pc);
+        core::PlanTrackBus track;
+        track.abRoute = 2; // both buses
+        core::FxSpec eq;
+        eq.kind = core::FxSpec::Kind::Eq3;
+        eq.eq[0] = core::biquadLowShelf(double(projectRate), 200.0, 2.0);
+        eq.eq[1] = core::biquadPeaking(double(projectRate), 1000.0, -1.5, 0.9);
+        eq.eq[2] = core::biquadHighShelf(double(projectRate), 4000.0, 1.0);
+        track.fx.push_back(eq);
+        core::FxSpec comp;
+        comp.kind = core::FxSpec::Kind::Comp;
+        comp.compAtkCoef = 0.99f;
+        comp.compRelCoef = 0.9995f;
+        track.fx.push_back(comp);
+        plan->mix.tracks.append(track);
+        core::FxSpec busEq = eq;
+        plan->mix.busB.fx.push_back(busEq);
+        core::FxSpec limiter;
+        limiter.kind = core::FxSpec::Kind::Limiter;
+        plan->mix.master.fx.push_back(limiter);
+        dev.planSlot().publish(plan);
+    }
+
     // Reset before the pump starts: the very first callback (and soxr's first
     // process call) must be covered, not only the steady state.
     hooks.reset();
@@ -101,6 +137,11 @@ bool runPhase(const Hooks& hooks, int projectRate, int deviceRate, const char* l
 
     const bool early = waitForPlayhead(dev, 6000); // first ~0.125 s
     const uint64_t earlyAllocations = hooks.count();
+    // P4: fader motion and a mode switch are RT parameter commands — the
+    // smoother, the crossfade and the split fold must not allocate either.
+    dev.sendCommand({ RtCommand::SetAbFader, 0, 0, 0.75f });
+    dev.sendCommand({ RtCommand::SetAbMode, 1, 0, 0.0f });
+    dev.sendCommand({ RtCommand::SetAbFader, 0, 0, 0.25f });
     const bool advanced = waitForPlayhead(dev, 24000); // 0.5 s of project time
     const uint64_t beforeStop = hooks.count();
     dev.sendCommand({ RtCommand::Stop });

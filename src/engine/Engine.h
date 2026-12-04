@@ -37,6 +37,7 @@ public:
     virtual void seek(int64_t sample) = 0;
     virtual void setLoop(bool on, int64_t start, int64_t end) = 0;
     virtual void setAbFader(double x) = 0; // RT parameter command, smoothed
+    virtual void setAbMode(bool split) = 0; // RT parameter command (P4)
     virtual TransportState state() const = 0;
 
     // GUI-thread drains for the 30 Hz telemetry/meter path (P1 task 4).
@@ -62,6 +63,7 @@ public:
     void seek(int64_t) override {}
     void setLoop(bool, int64_t, int64_t) override {}
     void setAbFader(double) override {}
+    void setAbMode(bool) override {}
     TransportState state() const override { return {}; }
     bool nextTelemetry(Telemetry&) override { return false; }
     bool nextDeviceEvent(DeviceEvent&) override { return false; }
@@ -102,6 +104,7 @@ public:
     void seek(int64_t sample) override;
     void setLoop(bool on, int64_t start, int64_t end) override;
     void setAbFader(double x) override; // RT parameter command, smoothed (P4)
+    void setAbMode(bool split) override; // RT parameter command (P4)
     TransportState state() const override;
 
     // GUI-thread drains for events and meters (30 Hz QTimer in ui::Transport).
@@ -119,6 +122,10 @@ private:
     bool loop_ = false;
     int64_t loopStart_ = 0;
     int64_t loopEnd_ = 0;
+    // A/B parameter state (P4): remembered across device reopen/recovery and
+    // re-sent as RT commands so a recovered device keeps the same audition.
+    double abFader_ = 0.5;
+    bool abSplit_ = false;
 };
 
 } // namespace ses::engine

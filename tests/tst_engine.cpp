@@ -575,9 +575,11 @@ private slots:
     // exit (decodePoolFillsMediaCache), the next pthread_create trips
     // "CHECK failed: sanitizer_thread_registry.cpp:186 live_.try_emplace". A 25-line
     // pure-Qt repro (QThreadPool teardown, then pthread_create) reproduces it with
-    // no ses code, so it is a toolchain artifact, not a race here. This is the only
-    // test that creates threads after the pool test would have run — keep it above
-    // the decode tests; everything after pool teardown creates no threads.
+    // no ses code, so it is a toolchain artifact, not a race here. The device tests
+    // (this one, deviceStreamsPlanThroughRingAndCountsUnderruns, and the P4
+    // publishRejectsInvalidPlanAndKeepsLastValidAudible) are the only tests that
+    // create threads after the pool test would have run — keep them above the
+    // decode tests; everything after pool teardown creates no threads.
     void devicePlaysPublishedPlanThroughCallback()
     {
         // End-to-end P2: a real plan published into the device slot, played on
@@ -654,6 +656,48 @@ private slots:
         dev.sendCommand({ RtCommand::Stop });
         dev.stop();
         dev.close();
+    }
+
+    void publishRejectsInvalidPlanAndKeepsLastValidAudible()
+    {
+        // A plan with invalid coefficients is rejected at publish time: the
+        // last valid plan must REMAIN audible (ROADMAP §5.1) — never a
+        // partially applied graph and never a hole.
+        DeviceEngine engine;
+        if (!engine.openOnNullBackend())
+            QSKIP("null audio backend unavailable");
+
+        // DC 0.25 into both buses: the A/B center reads 0.25·√2 ≈ 0.3536.
+        const std::vector<float> quiet(48000 * 10 * 2, 0.25f);
+        const std::vector<float> hot(48000 * 10 * 2, 1.0f); // would slam the limiter
+        engine.publishPlan(new RenderPlan(structuredPlan({ quiet }, { 2 })));
+        engine.play();
+
+        Telemetry t{};
+        float peak = 0.0f;
+        for (int i = 0; i < 400 && peak < 0.1f; ++i) {
+            while (engine.nextTelemetry(t))
+                peak = std::max(peak, t.masterPeak);
+            if (peak < 0.1f)
+                QThread::msleep(5);
+        }
+        QVERIFY2(peak > 0.2f && peak < 0.5f,
+                 qPrintable(QStringLiteral("valid plan peak %1").arg(peak)));
+
+        // A rejected plan (here: the builder's flag on invalid FX) is freed,
+        // never published — the quiet plan must keep sounding.
+        auto* invalid = new RenderPlan(structuredPlan({ hot }, { 2 }));
+        invalid->mix.valid = false;
+        engine.publishPlan(invalid);
+
+        float maxAfter = 0.0f;
+        for (int i = 0; i < 100; ++i) {
+            while (engine.nextTelemetry(t))
+                maxAfter = std::max(maxAfter, t.masterPeak);
+            QThread::msleep(5);
+        }
+        QVERIFY2(maxAfter < 0.5f, "the rejected plan became audible");
+        engine.stop();
     }
 
     void decodeWavToProjectRateWithPeakLods()
@@ -952,6 +996,40 @@ private:
         pc.fadeIn = fadeIn;
         pc.fadeOut = fadeOut;
         plan.clips.append(std::move(pc));
+        return plan;
+    }
+
+    // ---- P4 mix-graph fixtures -----------------------------------------------------
+
+    // A structured plan (the builder's shape) over caller-supplied arenas: one
+    // track bus + one clip per arena. The arenas are copied into AudioBuffers
+    // held by plan.bufferRefs, so the plan owns its PCM exactly like the real
+    // builder (DESIGN §4.3) and the caller's vectors may go out of scope.
+    static RenderPlan structuredPlan(const std::vector<std::vector<float>>& arenas,
+                                     const std::vector<uint8_t>& routes)
+    {
+        RenderPlan plan;
+        plan.sampleRate = 48000;
+        plan.mix.structured = true;
+        for (std::size_t t = 0; t < arenas.size(); ++t) {
+            ses::core::PlanTrackBus bus;
+            bus.abRoute = routes[t];
+            plan.mix.tracks.append(bus);
+            auto buffer = std::make_shared<ses::core::AudioBuffer>();
+            buffer->pcm = arenas[t];
+            buffer->sampleRate = 48000;
+            buffer->channels = 2;
+            buffer->frames = int64_t(arenas[t].size() / 2);
+            PlanClip pc;
+            pc.samples = buffer->pcm.data();
+            pc.arenaFrames = buffer->frames;
+            pc.length = buffer->frames;
+            pc.trackBus = int(t);
+            pc.gain = 1.0f;
+            pc.trackGain = 1.0f;
+            plan.clips.append(pc);
+            plan.bufferRefs.push_back(std::move(buffer));
+        }
         return plan;
     }
 
@@ -1359,6 +1437,191 @@ private slots:
         // A second reclaim is idempotent (no double free).
         slot.reclaim();
         QCOMPARE(slot.current(), second);
+    }
+
+    // ---- P4 slice 1: A/B buses, FX chains, master chain ------------------------------
+
+    void abBusesNullCoherentlyWhenIdentical()
+    {
+        // One track routed into both buses with identical content: A-only and
+        // B-only must render bit-identical (the DESIGN §4.5 null test).
+        const std::vector<float> dc(256 * 2, 0.5f);
+        const RenderPlan plan = structuredPlan({ dc }, { 2 });
+
+        PlanMixer aMixer, bMixer;
+        aMixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        bMixer.snapAb(1.0f, PlanMixer::AbMode::Crossfade);
+        float a[256 * 2], b[256 * 2];
+        aMixer.render(plan, 0, 256, a);
+        bMixer.render(plan, 0, 256, b);
+        for (int i = 0; i < 256 * 2; ++i)
+            QCOMPARE(a[i], b[i]);
+        QCOMPARE(a[0], 0.5f);
+
+        // The equal-power center puts each bus at −3 dB (DESIGN §4.5).
+        PlanMixer center;
+        center.snapAb(0.5f, PlanMixer::AbMode::Crossfade);
+        float out[256 * 2];
+        center.render(plan, 0, 256, out);
+        QVERIFY(std::fabs(out[0] - 0.5f * float(M_SQRT2)) < 1e-5f);
+    }
+
+    void abEqualPowerSweepHoldsConstantPower()
+    {
+        // Quadrature 300 Hz tones (exact 160-sample periods) on A and B:
+        // with gA² + gB² = 1 the summed power is constant across the sweep.
+        // Tolerance is fixed BEFORE measurement: ±0.05 dB.
+        constexpr int kRate = 48000, kFreq = 300, kFrames = 4800; // 30 periods
+        std::vector<float> aTone(kFrames * 2), bTone(kFrames * 2);
+        for (int i = 0; i < kFrames; ++i) {
+            const double w = 2.0 * M_PI * kFreq * double(i) / kRate;
+            aTone[std::size_t(i) * 2] = aTone[std::size_t(i) * 2 + 1] = 0.5f * float(std::sin(w));
+            bTone[std::size_t(i) * 2] = bTone[std::size_t(i) * 2 + 1] = 0.5f * float(std::cos(w));
+        }
+        const RenderPlan plan = structuredPlan({ aTone, bTone }, { 0, 1 });
+        const double expected = 0.5 / std::sqrt(2.0);
+        const double tolerance = expected * (std::pow(10.0, 0.05 / 20.0) - 1.0);
+
+        for (double x : { 0.0, 0.25, 0.5, 0.75, 1.0 }) {
+            PlanMixer mixer;
+            mixer.snapAb(float(x), PlanMixer::AbMode::Crossfade);
+            const std::vector<float> out = mixer.renderOffline(plan, kFrames);
+            double power = 0.0;
+            for (int i = 0; i < kFrames; ++i)
+                power += double(out[std::size_t(i) * 2]) * double(out[std::size_t(i) * 2]);
+            const double rms = std::sqrt(power / kFrames);
+            QVERIFY2(std::fabs(rms - expected) <= tolerance,
+                     qPrintable(QStringLiteral("fader %1: rms %2, expected %3")
+                                    .arg(x).arg(rms).arg(expected)));
+        }
+    }
+
+    void abSplitModeIsolatesBuses()
+    {
+        // Track 0 → A only, track 1 → B only: split mode folds A into the
+        // left ear and B into the right, and the balance attenuates only its
+        // own ear ("split channels contain only their assigned bus").
+        const std::vector<float> aDc(256 * 2, 0.5f), bDc(256 * 2, -0.25f);
+        const RenderPlan plan = structuredPlan({ aDc, bDc }, { 0, 1 });
+
+        PlanMixer mixer;
+        float out[256 * 2];
+
+        // Center: both ears at full level in their own ear (DESIGN §4.5).
+        mixer.snapAb(0.5f, PlanMixer::AbMode::Split);
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.5f);
+        QCOMPARE(out[1], -0.25f);
+
+        // A end: B's ear is exactly silent — only the assigned bus remains.
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Split);
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.5f);
+        QCOMPARE(out[1], 0.0f);
+
+        // B end: A's ear is exactly silent.
+        mixer.snapAb(1.0f, PlanMixer::AbMode::Split);
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.0f);
+        QCOMPARE(out[1], -0.25f);
+    }
+
+    void abFaderRampIsClickFree()
+    {
+        // A fader move is a 10 ms per-sample ramp; with DC on A the output IS
+        // the crossfade gain, so every sample step must be bounded by the
+        // curve's max slope (π/2 over 480 samples at 48 kHz) and monotone.
+        const std::vector<float> aDc(1024 * 2, 1.0f);
+        const RenderPlan plan = structuredPlan({ aDc }, { 0 });
+
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        std::vector<float> out(1024 * 2);
+        mixer.render(plan, 0, 256, out.data());
+        mixer.setAbFader(1.0f); // smooth move — the RT parameter command
+        for (std::size_t block = 256; block < 1024; block += 256)
+            mixer.render(plan, static_cast<long long>(block), 256, out.data() + block * 2);
+
+        const float maxStep = float(M_PI / 2.0) / 480.0f * 1.001f;
+        float prev = out[0];
+        QVERIFY(std::isfinite(prev));
+        for (int i = 1; i < 1024; ++i) {
+            const float v = out[std::size_t(i) * 2];
+            QVERIFY(std::isfinite(v));
+            QVERIFY(std::fabs(v - prev) <= maxStep); // no click
+            QVERIFY(v <= prev + 1e-6f);              // monotone: no wobble
+            QCOMPARE(out[std::size_t(i) * 2 + 1], out[std::size_t(i) * 2]);
+            prev = v;
+        }
+        // The ramp lands exactly on the target (no asymptotic drift).
+        QCOMPARE(out[1023 * 2], 0.0f);
+    }
+
+    void fxChainsApplyAcrossTrackBusAndMaster()
+    {
+        // Track FX → bus chain → master chain multiply in order; the master
+        // soft limiter stays out of the way below its knee.
+        const std::vector<float> dc(256 * 2, 1.0f);
+        RenderPlan plan = structuredPlan({ dc }, { 1 }); // track → B only
+
+        ses::core::FxSpec trackGainFx;
+        trackGainFx.kind = ses::core::FxSpec::Kind::Gain;
+        trackGainFx.gain = 0.5f;
+        plan.mix.tracks[0].fx.push_back(trackGainFx);
+        plan.mix.busB.gain = 0.5f;
+        plan.mix.master.gain = 0.5f;
+        ses::core::FxSpec limiter;
+        limiter.kind = ses::core::FxSpec::Kind::Limiter; // default −0.3 dBFS ceiling
+        plan.mix.master.fx.push_back(limiter);
+
+        PlanMixer mixer;
+        mixer.snapAb(1.0f, PlanMixer::AbMode::Crossfade); // B only
+        float out[256 * 2];
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.125f); // 1.0 x 0.5 (track) x 0.5 (bus B) x 0.5 (master)
+
+        // A-only hears nothing from a B-routed track.
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.0f);
+    }
+
+    void structuredOfflineMatchesBlockRender()
+    {
+        // Export == playback (DESIGN §4.7) through the FULL P4 mix graph:
+        // automation, A/B blending, bus inserts and the master chain must
+        // render identical bytes offline and block-by-block.
+        const std::vector<float> half(2048 * 2, 0.5f), one(2048 * 2, 1.0f);
+        RenderPlan plan = structuredPlan({ half, one }, { 2, 1 });
+        PlanClip& a = plan.clips[0];
+        a.timelineStart = 0;
+        a.length = 1024;
+        a.gainAutomation = QVector<ses::core::AutomationPoint>{ { 0, 0.0, QStringLiteral("linear") },
+                                                                 { 1024, 1.0, QStringLiteral("linear") } };
+        PlanClip& b = plan.clips[1];
+        b.timelineStart = 256;
+        b.length = 768;
+        ses::core::FxSpec gainFx;
+        gainFx.kind = ses::core::FxSpec::Kind::Gain;
+        gainFx.gain = 0.75f;
+        plan.mix.busB.fx.push_back(gainFx);
+        plan.mix.master.gain = 0.5f;
+
+        PlanMixer offline, manual;
+        offline.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        manual.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        const std::vector<float> bounce = offline.renderOffline(plan, 2048);
+        QCOMPARE(bounce.size(), std::size_t(4096));
+        std::vector<float> blocks(4096, 0.0f);
+        for (std::size_t block = 0; block < 2048; block += 256)
+            manual.render(plan, static_cast<long long>(block), 256, blocks.data() + block * 2);
+        for (std::size_t i = 0; i < bounce.size(); ++i)
+            QCOMPARE(blocks[i], bounce[i]);
+
+        // Deterministic: a repeated bounce hashes identical.
+        PlanMixer again;
+        again.snapAb(0.3f, PlanMixer::AbMode::Crossfade);
+        QVERIFY(again.renderOffline(plan, 2048) == bounce);
     }
 
 };

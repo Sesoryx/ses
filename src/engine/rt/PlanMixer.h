@@ -1,14 +1,25 @@
 #pragma once
-// ses::engine — RT plan mixer (DESIGN.md §4.2, ROADMAP P2).
+// ses::engine — RT plan mixer (DESIGN.md §4.2/§4.5, ROADMAP P2 + P4 slice 1).
 //
-// Reads an immutable core::RenderPlan and renders one block: clips are
-// scheduled by timeline position, gain/pan/mute applied, fade-in/out evaluated
-// per sample from the same core::fadeInGain/fadeOutGain the bounce renderer
-// uses. No allocation, no locks, no Qt, no logging — the callback rules of
-// DESIGN §2/§4 apply to everything in this header and its caller.
+// Reads an immutable core::RenderPlan and renders one block through the
+// complete mix graph: per-clip stage (gain/pan/automation/fades) → per-track
+// sum + FX chain → A/B routing → bus A/B chains → equal-power crossfade or
+// split → master gain + soft limiter. No allocation, no locks, no Qt, no
+// logging — the callback rules of DESIGN §2/§4 apply to everything in this
+// header and its caller.
 //
 // Same math as the offline bounce (DESIGN §4.7): export == playback by
-// construction. Golden-render tests compare the two.
+// construction. Golden-render tests compare the two. The DSP itself lives
+// once in core/render/Fx.h; this class only schedules it.
+//
+// RT state rule (DESIGN §4.2): the plan carries immutable coefficients and
+// routing; filter history, envelopes and the A/B fader smoother live here,
+// outside the plan, in fixed-capacity storage sized at construction. Chain
+// state resets (bounded, allocation-free) when a chain's coefficient hash
+// changes, so a rebuilt-but-unchanged plan never clicks.
+//
+// Plans with no mix graph (mix.structured == false) render as the raw clip
+// sum — the P2 behavior, kept as the unit-test path for the per-clip stage.
 
 #include "core/render/RenderPlan.h"
 
@@ -25,6 +36,14 @@ public:
     // Streaming-ring scratch chunk in frames (one master-SRC demand block is
     // 8192 project frames; larger blocks are looped over this scratch).
     static constexpr std::size_t kStreamScratchFrames = 8192;
+    // RT scratch is sized to these at construction (ROADMAP P4: "RT state
+    // carries envelopes and filter history sized at publication" — fixed
+    // capacity, so publication itself can never allocate on the RT thread).
+    static constexpr int kMaxTracks = core::PlanMix::kMaxTracks;
+    static constexpr std::size_t kMaxFxPerChain = core::PlanMix::kMaxFxPerChain;
+    static constexpr std::size_t kMaxBlockFrames = 4096;
+
+    enum class AbMode : uint8_t { Crossfade = 0, Split = 1 };
 
     PlanMixer();
 
@@ -41,26 +60,63 @@ public:
         return underruns_.load(std::memory_order_relaxed);
     }
 
+    // ---- A/B parameter commands (RT-safe, no allocation) --------------------------
+    // Fader motion is a parameter command, not a plan rebuild (DESIGN §4.5).
+    // setAbFader() targets the 10 ms click-suppression ramp; snapAb() jumps
+    // the smoother (project load, export start, tests) so a static position
+    // renders exactly.
+    void setAbFader(float x) noexcept;
+    void setAbMode(AbMode mode) noexcept;
+    void snapAb(float x, AbMode mode) noexcept;
+    float abFaderTarget() const noexcept { return abTarget_; }
+    float abFaderSmoothed() const noexcept { return abSmoothed_; }
+    AbMode abMode() const noexcept { return abMode_; }
+
     // Renders [playhead, playhead+frames) of `plan` into `output` (interleaved
     // stereo, replaced). `plan` must stay alive and immutable for the whole
     // call — the slot guarantees that across the callback.
     void render(const core::RenderPlan& plan, long long playhead,
-                std::size_t frames, float* output) const noexcept;
+                std::size_t frames, float* output) noexcept;
 
     // Offline loop over the same mixer (DESIGN §4.7 "export == playback"):
     // renders `frames` samples from playhead 0 in 256-frame blocks and
     // returns the full stereo buffer. Non-RT (allocates) — used by the P4
     // bounce and by golden-render tests.
     std::vector<float> renderOffline(const core::RenderPlan& plan,
-                                     std::size_t frames) const;
+                                     std::size_t frames);
 
     // True when no clip in the plan overlaps [playhead, playhead+frames).
     bool silentAt(const core::RenderPlan& plan, long long playhead,
-                  std::size_t frames) const noexcept;
+                 std::size_t frames) const noexcept;
 
 private:
-    mutable std::vector<float> streamScratch_; // RT-owned after the ctor
+    // One insert chain's RT state: one FxState slot per insert plus the
+    // coefficient hash that detects topology changes (bounded reset).
+    struct ChainState {
+        core::FxState fx[kMaxFxPerChain];
+        uint64_t hash = 0;
+        bool seen = false;
+    };
+
+    void renderChunk(const core::RenderPlan& plan, long long playhead,
+                     std::size_t frames, float* output) noexcept;
+    // Sums one clip into `dest` (the per-clip stage; shared by every path).
+    void mixClipInto(const core::PlanClip& clip, long long playhead,
+                     std::size_t frames, float* dest);
+    static void runChain(const core::PlanChain& chain, ChainState& state,
+                         float* buf, std::size_t frames) noexcept;
+
+    std::vector<float> streamScratch_; // RT-owned after the ctor
+    std::vector<float> trackScratch_;  // one track sum, kMaxBlockFrames stereo
+    std::vector<float> busScratch_;    // bus A + bus B, kMaxBlockFrames stereo each
     mutable std::atomic<uint32_t> underruns_{0};
+
+    ChainState trackState_[kMaxTracks];
+    ChainState busState_[2]; // A, B
+    ChainState masterState_;
+    float abTarget_ = 0.5f;
+    float abSmoothed_ = 0.5f;
+    AbMode abMode_ = AbMode::Crossfade;
 };
 
 } // namespace ses::engine

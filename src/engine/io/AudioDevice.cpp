@@ -321,7 +321,13 @@ void AudioDevice::applyCommands()
             loop_ = cmd.x != 0.0f && loopEnd_ > loopStart_;
             break;
         case RtCommand::SetAbFader:
-            abFader_ = cmd.x; // feeds the smoother target in P4
+            // P4: fader motion is a parameter command — the mixer smooths it
+            // with the 10 ms click-suppression ramp (DESIGN §4.5).
+            planMixer_.setAbFader(cmd.x);
+            break;
+        case RtCommand::SetAbMode:
+            planMixer_.setAbMode(cmd.a != 0 ? PlanMixer::AbMode::Split
+                                            : PlanMixer::AbMode::Crossfade);
             break;
         }
     }

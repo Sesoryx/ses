@@ -1,6 +1,7 @@
-// PlanMixer implementation (ROADMAP P2, DESIGN §4.2/§4.6). RT-safe: the only
-// operations are reads of the immutable plan, float math and writes into the
-// caller's buffer. `noexcept` because the callback must never throw.
+// PlanMixer implementation (ROADMAP P2 + P4 slice 1, DESIGN §4.2/§4.5/§4.6).
+// RT-safe: the only operations are reads of the immutable plan, float math
+// and writes into preallocated scratch. `noexcept` because the callback must
+// never throw. The DSP itself is core/render/Fx.h (one shared implementation).
 
 #include "engine/rt/PlanMixer.h"
 
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace ses::engine {
 
@@ -37,120 +39,343 @@ inline float fadeGainAt(const core::PlanClip& clip, int64_t src) noexcept
     return g;
 }
 
+// ---- chain state identity -------------------------------------------------------------
+
+// FNV-1a over the exact float fields of a chain's coefficients. Two chains
+// with equal coefficients share state (no reset — a rebuilt-but-identical
+// plan never clicks); any coefficient change resets that chain's history.
+// Fields are hashed individually (never raw struct bytes) so padding can
+// never make the hash nondeterministic.
+inline uint64_t hashU32(uint32_t v, uint64_t h) noexcept
+{
+    for (int i = 0; i < 4; ++i) {
+        h ^= (v >> (8 * i)) & 0xffu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline uint64_t hashFloat(float v, uint64_t h) noexcept
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof bits);
+    return hashU32(bits, h);
+}
+
+uint64_t fxHash(const core::FxSpec& s, uint64_t h) noexcept
+{
+    h = hashU32(uint32_t(s.kind), h);
+    switch (s.kind) {
+    case core::FxSpec::Kind::None:
+        break;
+    case core::FxSpec::Kind::Gain:
+        h = hashFloat(s.gain, h);
+        break;
+    case core::FxSpec::Kind::Eq3:
+        for (const core::BiquadCoeffs& c : s.eq) {
+            h = hashFloat(c.b0, h);
+            h = hashFloat(c.b1, h);
+            h = hashFloat(c.b2, h);
+            h = hashFloat(c.a1, h);
+            h = hashFloat(c.a2, h);
+        }
+        break;
+    case core::FxSpec::Kind::Comp:
+        h = hashFloat(s.compThreshold, h);
+        h = hashFloat(s.compSlope, h);
+        h = hashFloat(s.compAtkCoef, h);
+        h = hashFloat(s.compRelCoef, h);
+        h = hashFloat(s.compMakeup, h);
+        break;
+    case core::FxSpec::Kind::Limiter:
+        h = hashFloat(s.limCeiling, h);
+        h = hashFloat(s.limKnee, h);
+        h = hashFloat(s.limRelCoef, h);
+        break;
+    }
+    return h;
+}
+
+uint64_t chainHash(const core::PlanChain& chain) noexcept
+{
+    uint64_t h = 14695981039346656037ULL;
+    h = hashFloat(chain.gain, h);
+    for (const core::FxSpec& s : chain.fx)
+        h = fxHash(s, h);
+    return h != 0 ? h : 1; // 0 marks "never seen"
+}
+
 } // namespace
 
 PlanMixer::PlanMixer()
     : streamScratch_(kStreamScratchFrames * 2, 0.0f)
+    , trackScratch_(kMaxBlockFrames * 2, 0.0f)
+    , busScratch_(kMaxBlockFrames * 4, 0.0f)
 {
 }
 
-void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
-                       std::size_t frames, float* output) const noexcept
+void PlanMixer::setAbFader(float x) noexcept
 {
-    if (!output || frames == 0)
+    abTarget_ = std::isfinite(x) ? std::clamp(x, 0.0f, 1.0f) : 0.5f;
+}
+
+void PlanMixer::setAbMode(AbMode mode) noexcept
+{
+    abMode_ = mode;
+}
+
+void PlanMixer::snapAb(float x, AbMode mode) noexcept
+{
+    setAbFader(x);
+    abSmoothed_ = abTarget_;
+    abMode_ = mode;
+}
+
+void PlanMixer::runChain(const core::PlanChain& chain, ChainState& state,
+                         float* buf, std::size_t frames) noexcept
+{
+    const uint64_t h = chainHash(chain);
+    if (!state.seen || state.hash != h) {
+        for (core::FxState& s : state.fx)
+            s.reset(); // bounded: kMaxFxPerChain small POD resets
+        state.hash = h;
+        state.seen = true;
+    }
+    const float g = std::isfinite(chain.gain) ? std::max(0.0f, chain.gain) : 1.0f;
+    if (g != 1.0f) { // skip the multiply so identity chains stay bit-exact
+        for (std::size_t i = 0; i < frames * 2; ++i)
+            buf[i] *= g;
+    }
+    const std::size_t n = std::min(chain.fx.size(), kMaxFxPerChain);
+    for (std::size_t i = 0; i < n; ++i)
+        core::processFx(chain.fx[i], state.fx[i], buf, frames);
+}
+
+// The per-clip stage: scheduling + gain/pan/automation/fades — identical for
+// the raw-sum path and every bus of the mix graph (DESIGN §4.6).
+void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
+                            std::size_t frames, float* dest)
+{
+    const bool streaming = clip.stream != nullptr;
+    if (clip.muted || clip.length <= 0 || (!streaming && !clip.samples))
         return;
-    std::fill_n(output, frames * 2, 0.0f);
 
-    std::size_t used = 0;
-    for (const core::PlanClip& clip : plan.clips) {
-        if (used >= kMaxClips)
-            break; // bounded scratch: the plan builder caps at kMaxClips
-        const bool streaming = clip.stream != nullptr;
-        if (clip.muted || clip.length <= 0 || (!streaming && !clip.samples))
-            continue;
+    std::size_t outOffset = 0;
+    std::size_t sourceOffset = 0;
+    using UnsignedTimeline = std::make_unsigned_t<long long>;
+    if (playhead < clip.timelineStart) {
+        const auto untilStart = static_cast<UnsignedTimeline>(clip.timelineStart)
+            - static_cast<UnsignedTimeline>(playhead);
+        if (untilStart >= frames)
+            return;
+        outOffset = static_cast<std::size_t>(untilStart);
+    } else {
+        const auto elapsed = static_cast<UnsignedTimeline>(playhead)
+            - static_cast<UnsignedTimeline>(clip.timelineStart);
+        if (elapsed >= UnsignedTimeline(clip.length))
+            return;
+        sourceOffset = static_cast<std::size_t>(elapsed);
+    }
 
-        std::size_t outOffset = 0;
-        std::size_t sourceOffset = 0;
-        using UnsignedTimeline = std::make_unsigned_t<long long>;
-        if (playhead < clip.timelineStart) {
-            const auto untilStart = static_cast<UnsignedTimeline>(clip.timelineStart)
-                - static_cast<UnsignedTimeline>(playhead);
-            if (untilStart >= frames)
-                continue;
-            outOffset = static_cast<std::size_t>(untilStart);
-        } else {
-            const auto elapsed = static_cast<UnsignedTimeline>(playhead)
-                - static_cast<UnsignedTimeline>(clip.timelineStart);
-            if (elapsed >= clip.length)
-                continue;
-            sourceOffset = static_cast<std::size_t>(elapsed);
-        }
+    const std::size_t count = std::min(frames - outOffset, std::size_t(clip.length - sourceOffset));
+    if (count == 0)
+        return;
 
-        const std::size_t count = std::min(frames - outOffset, std::size_t(clip.length - sourceOffset));
-        if (count == 0)
-            continue;
+    const float gain = std::isfinite(clip.gain) ? clip.gain : 0.0f;
+    const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
+    const float trackGain = std::isfinite(clip.trackGain) ? clip.trackGain : 0.0f;
+    // Per-sample track stage (DESIGN §4.2/§4.6): clip gain x the
+    // track.gain automation (fallback: static track gain) x fades; pan
+    // likewise from track.pan automation. Stateless, allocation-free;
+    // the math is the golden-tested core::automationValueAt, so RT and
+    // the bounce agree exactly. Empty lanes read the statics.
+    const auto sampleGain = [&](int64_t src) -> float {
+        const float autoGain = float(core::automationValueAt(
+            clip.gainAutomation, trackGain, clip.timelineStart + src));
+        return gain * (std::isfinite(autoGain) ? autoGain : 0.0f) * fadeGainAt(clip, src);
+    };
+    const auto samplePan = [&](int64_t src, float& leftPan, float& rightPan) {
+        const float autoPan = float(core::automationValueAt(
+            clip.panAutomation, pan, clip.timelineStart + src));
+        const float ap = std::isfinite(autoPan) ? std::clamp(autoPan, -1.0f, 1.0f) : 0.0f;
+        leftPan = ap > 0.0f ? 1.0f - ap : 1.0f;
+        rightPan = ap < 0.0f ? 1.0f + ap : 1.0f;
+    };
 
-        const float gain = std::isfinite(clip.gain) ? clip.gain : 0.0f;
-        const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
-        const float trackGain = std::isfinite(clip.trackGain) ? clip.trackGain : 0.0f;
-        // Per-sample track stage (DESIGN §4.2/§4.6): clip gain x the
-        // track.gain automation (fallback: static track gain) x fades; pan
-        // likewise from track.pan automation. Stateless, allocation-free;
-        // the math is the golden-tested core::automationValueAt, so RT and
-        // the bounce agree exactly. Empty lanes read the statics.
-        const auto sampleGain = [&](int64_t src) -> float {
-            const float autoGain = float(core::automationValueAt(
-                clip.gainAutomation, trackGain, clip.timelineStart + src));
-            return gain * (std::isfinite(autoGain) ? autoGain : 0.0f) * fadeGainAt(clip, src);
-        };
-        const auto samplePan = [&](int64_t src, float& leftPan, float& rightPan) {
-            const float autoPan = float(core::automationValueAt(
-                clip.panAutomation, pan, clip.timelineStart + src));
-            const float ap = std::isfinite(autoPan) ? std::clamp(autoPan, -1.0f, 1.0f) : 0.0f;
-            leftPan = ap > 0.0f ? 1.0f - ap : 1.0f;
-            rightPan = ap < 0.0f ? 1.0f + ap : 1.0f;
-        };
-
-        if (streaming) {
-            // Long-file path (P2 task 4): pull the block from the prefetch
-            // ring. The requested absolute source is published first so the
-            // producer paces itself (it never overwrites unread data).
-            const int64_t want = clip.sourceOffset + static_cast<int64_t>(sourceOffset);
-            clip.stream->setWant(want);
-            std::size_t done = 0;
-            bool underran = false;
-            while (done < count) {
-                const std::size_t chunk = count - done < kStreamScratchFrames
-                                              ? count - done
-                                              : kStreamScratchFrames;
-                const std::size_t got = clip.stream->readFrames(
-                    want + static_cast<int64_t>(done), streamScratch_.data(), chunk);
-                if (got < chunk)
-                    underran = true; // silence for the missing tail (DESIGN §4.3)
-                for (std::size_t i = 0; i < chunk; ++i) {
-                    const int64_t src = int64_t(sourceOffset + done + i);
-                    const float g = sampleGain(src);
-                    float leftPan = 0.0f, rightPan = 0.0f;
-                    samplePan(src, leftPan, rightPan);
-                    const float left = streamScratch_[i * 2];
-                    const float right = streamScratch_[i * 2 + 1];
-                    output[(outOffset + done + i) * 2]
-                        += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
-                    output[(outOffset + done + i) * 2 + 1]
-                        += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
-                }
-                done += chunk;
-            }
-            if (underran)
-                underruns_.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            const float* samples = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
-            for (std::size_t i = 0; i < count; ++i) {
-                const int64_t src = int64_t(sourceOffset + i);
+    if (streaming) {
+        // Long-file path (P2 task 4): pull the block from the prefetch
+        // ring. The requested absolute source is published first so the
+        // producer paces itself (it never overwrites unread data).
+        const int64_t want = clip.sourceOffset + static_cast<int64_t>(sourceOffset);
+        clip.stream->setWant(want);
+        std::size_t done = 0;
+        bool underran = false;
+        while (done < count) {
+            const std::size_t chunk = count - done < kStreamScratchFrames
+                                          ? count - done
+                                          : kStreamScratchFrames;
+            const std::size_t got = clip.stream->readFrames(
+                want + static_cast<int64_t>(done), streamScratch_.data(), chunk);
+            if (got < chunk)
+                underran = true; // silence for the missing tail (DESIGN §4.3)
+            for (std::size_t i = 0; i < chunk; ++i) {
+                const int64_t src = int64_t(sourceOffset + done + i);
                 const float g = sampleGain(src);
                 float leftPan = 0.0f, rightPan = 0.0f;
                 samplePan(src, leftPan, rightPan);
-                const float left = samples[i * 2];
-                const float right = samples[i * 2 + 1];
-                output[(outOffset + i) * 2] += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
-                output[(outOffset + i) * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
+                const float left = streamScratch_[i * 2];
+                const float right = streamScratch_[i * 2 + 1];
+                dest[(outOffset + done + i) * 2]
+                    += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
+                dest[(outOffset + done + i) * 2 + 1]
+                    += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
             }
+            done += chunk;
         }
-        ++used;
+        if (underran)
+            underruns_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        const float* samples = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
+        for (std::size_t i = 0; i < count; ++i) {
+            const int64_t src = int64_t(sourceOffset + i);
+            const float g = sampleGain(src);
+            float leftPan = 0.0f, rightPan = 0.0f;
+            samplePan(src, leftPan, rightPan);
+            const float left = samples[i * 2];
+            const float right = samples[i * 2 + 1];
+            dest[(outOffset + i) * 2] += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
+            dest[(outOffset + i) * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
+        }
     }
 }
 
-std::vector<float> PlanMixer::renderOffline(const core::RenderPlan& plan, std::size_t frames) const
+void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
+                            std::size_t frames, float* output) noexcept
+{
+    if (!plan.mix.structured) {
+        // Raw clip sum (P2 behavior): no mix graph on the plan, so the
+        // per-clip stage renders straight to the output. Unit-test path.
+        std::fill_n(output, frames * 2, 0.0f);
+        std::size_t used = 0;
+        for (const core::PlanClip& clip : plan.clips) {
+            if (used >= kMaxClips)
+                break; // bounded per-block work (the RT budget rule)
+            if (clip.muted || clip.length <= 0 || (!clip.stream && !clip.samples))
+                continue;
+            mixClipInto(clip, playhead, frames, output);
+            ++used;
+        }
+        return;
+    }
+
+    // ---- P4 mix graph: track buses → A/B buses → crossfade/split → master ----
+    float* busA = busScratch_.data();
+    float* busB = busScratch_.data() + kMaxBlockFrames * 2;
+    std::fill_n(busA, frames * 2, 0.0f);
+    std::fill_n(busB, frames * 2, 0.0f);
+
+    std::size_t used = 0;
+    const int nTracks = std::min<int>(int(plan.mix.tracks.size()), kMaxTracks);
+    for (int t = 0; t < nTracks; ++t) {
+        const core::PlanTrackBus& bus = plan.mix.tracks[std::size_t(t)];
+        float* sum = trackScratch_.data();
+        std::fill_n(sum, frames * 2, 0.0f);
+        for (const core::PlanClip& clip : plan.clips) {
+            if (clip.trackBus != t)
+                continue;
+            if (used >= kMaxClips)
+                break;
+            if (clip.muted || clip.length <= 0 || (!clip.stream && !clip.samples))
+                continue;
+            mixClipInto(clip, playhead, frames, sum);
+            ++used;
+        }
+        runChain(bus, trackState_[t], sum, frames);
+        const bool toA = bus.abRoute != 1;
+        const bool toB = bus.abRoute != 0;
+        for (std::size_t i = 0; i < frames * 2; ++i) {
+            if (toA)
+                busA[i] += sum[i];
+            if (toB)
+                busB[i] += sum[i];
+        }
+    }
+
+    // Loose clips (no/overflowing track bus): both buses, no track chain.
+    {
+        float* sum = trackScratch_.data();
+        std::fill_n(sum, frames * 2, 0.0f);
+        bool any = false;
+        for (const core::PlanClip& clip : plan.clips) {
+            if (clip.trackBus >= 0 && clip.trackBus < nTracks)
+                continue;
+            if (used >= kMaxClips)
+                break;
+            if (clip.muted || clip.length <= 0 || (!clip.stream && !clip.samples))
+                continue;
+            mixClipInto(clip, playhead, frames, sum);
+            any = true;
+            ++used;
+        }
+        if (any) {
+            for (std::size_t i = 0; i < frames * 2; ++i) {
+                busA[i] += sum[i];
+                busB[i] += sum[i];
+            }
+        }
+    }
+
+    runChain(plan.mix.busA, busState_[0], busA, frames);
+    runChain(plan.mix.busB, busState_[1], busB, frames);
+
+    // A/B combine (DESIGN §4.5). The fader position is smoothed with a 10 ms
+    // per-sample linear ramp (click suppression); the mode is an instant
+    // parameter change (a rare popover action, not fader motion).
+    const float rampStep = 1.0f / std::max(1.0f, 0.010f * float(plan.sampleRate));
+    float x = abSmoothed_;
+    if (abMode_ == AbMode::Split) {
+        // A → left ear, B → right ear; the fader is a balance (§4.5).
+        for (std::size_t i = 0; i < frames; ++i) {
+            const float d = abTarget_ - x;
+            x += d > rampStep ? rampStep : (d < -rampStep ? -rampStep : d);
+            float gL = 1.0f, gR = 1.0f;
+            core::abSplitGains(x, gL, gR);
+            const float monoA = 0.5f * (busA[i * 2] + busA[i * 2 + 1]);
+            const float monoB = 0.5f * (busB[i * 2] + busB[i * 2 + 1]);
+            output[i * 2] = monoA * gL;
+            output[i * 2 + 1] = monoB * gR;
+        }
+    } else {
+        for (std::size_t i = 0; i < frames; ++i) {
+            const float d = abTarget_ - x;
+            x += d > rampStep ? rampStep : (d < -rampStep ? -rampStep : d);
+            float gA = 1.0f, gB = 0.0f;
+            core::abCrossfadeGains(x, gA, gB);
+            output[i * 2] = busA[i * 2] * gA + busB[i * 2] * gB;
+            output[i * 2 + 1] = busA[i * 2 + 1] * gA + busB[i * 2 + 1] * gB;
+        }
+    }
+    abSmoothed_ = x;
+
+    // Master chain: gain + soft limiter (MasterState).
+    runChain(plan.mix.master, masterState_, output, frames);
+}
+
+void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
+                       std::size_t frames, float* output) noexcept
+{
+    if (!output || frames == 0)
+        return;
+    std::size_t done = 0;
+    while (done < frames) {
+        const std::size_t chunk = std::min(frames - done, kMaxBlockFrames);
+        renderChunk(plan, playhead + static_cast<long long>(done), chunk,
+                    output + done * 2);
+        done += chunk;
+    }
+}
+
+std::vector<float> PlanMixer::renderOffline(const core::RenderPlan& plan, std::size_t frames)
 {
     constexpr std::size_t kBlock = 256;
     std::vector<float> out(frames * 2, 0.0f);

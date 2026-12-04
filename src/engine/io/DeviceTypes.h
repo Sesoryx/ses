@@ -22,9 +22,10 @@ struct DeviceEvent {
     enum Kind : uint8_t { Started, Stopped, Rerouted, InterruptionBegan, InterruptionEnded } kind;
 };
 
-// GUI → RT commands (play/stop/seek/loop/abFader), applied at block boundaries.
+// GUI → RT commands (play/stop/seek/loop/abFader/abMode), applied at block
+// boundaries.
 struct RtCommand {
-    enum Kind : uint8_t { Play, Stop, Seek, SetLoop, SetAbFader } kind;
+    enum Kind : uint8_t { Play, Stop, Seek, SetLoop, SetAbFader, SetAbMode } kind;
     int64_t a = 0, b = 0;
     float x = 0.0f;
 };

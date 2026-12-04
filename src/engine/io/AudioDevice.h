@@ -94,7 +94,8 @@ private:
     std::atomic<bool> closing_{false};
     int64_t loopStart_ = 0, loopEnd_ = 0;
     bool loop_ = false;
-    float abFader_ = 0.5f; // wired to the bus crossfade in P4
+    // A/B fader + mode live in planMixer_ (RT parameters applied by
+    // applyCommands at block boundaries — P4).
     uint32_t xruns_ = 0, underruns_ = 0;
 
     // Master SRC (ROADMAP §3.3): project rate → device rate. Built in init()

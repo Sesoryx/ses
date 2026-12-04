@@ -2,6 +2,8 @@
 
 #include "engine/io/AudioDevice.h"
 
+#include <algorithm>
+
 namespace ses::engine {
 
 const char* engineModuleName()
@@ -17,12 +19,25 @@ const char* engineModuleName()
 DeviceEngine::DeviceEngine() = default;
 DeviceEngine::~DeviceEngine() = default;
 
+namespace {
+
+// Replays the remembered A/B parameter state into a freshly opened device
+// (P4): recovery must not silently reset the audition position/mode.
+void sendAbState(AudioDevice& dev, double fader, bool split)
+{
+    dev.sendCommand({ RtCommand::SetAbFader, 0, 0, static_cast<float>(fader) });
+    dev.sendCommand({ RtCommand::SetAbMode, split ? 1 : 0, 0, 0.0f });
+}
+
+} // namespace
+
 bool DeviceEngine::open(int sampleRate, unsigned periodFrames)
 {
     auto dev = std::make_unique<AudioDevice>();
     if (!dev->open(sampleRate, periodFrames))
         return false;
     device_ = std::move(dev);
+    sendAbState(*device_, abFader_, abSplit_);
     return true;
 }
 
@@ -32,6 +47,7 @@ bool DeviceEngine::openOnNullBackend(int sampleRate, unsigned periodFrames)
     if (!dev->openOnBackend(ma_backend_null, sampleRate, periodFrames))
         return false;
     device_ = std::move(dev);
+    sendAbState(*device_, abFader_, abSplit_);
     return true;
 }
 
@@ -85,9 +101,18 @@ void DeviceEngine::setLoop(bool on, int64_t start, int64_t end)
 
 void DeviceEngine::setAbFader(double x)
 {
+    abFader_ = std::clamp(x, 0.0, 1.0);
     if (!available())
         return;
-    device_->sendCommand({ RtCommand::SetAbFader, 0, 0, static_cast<float>(x) });
+    device_->sendCommand({ RtCommand::SetAbFader, 0, 0, static_cast<float>(abFader_) });
+}
+
+void DeviceEngine::setAbMode(bool split)
+{
+    abSplit_ = split;
+    if (!available())
+        return;
+    device_->sendCommand({ RtCommand::SetAbMode, split ? 1 : 0, 0, 0.0f });
 }
 
 TransportState DeviceEngine::state() const
@@ -117,6 +142,13 @@ void DeviceEngine::publishPlan(core::RenderPlan* plan)
 {
     if (!plan)
         return;
+    if (!plan->mix.valid) {
+        // Rejected plan (invalid FX coefficients / unbuildable chain): the
+        // last valid plan must remain audible, never a partial graph
+        // (ROADMAP §5.1). The engine owns the plan, so free it here.
+        delete plan;
+        return;
+    }
     if (device_)
         device_->planSlot().publish(plan);
     else

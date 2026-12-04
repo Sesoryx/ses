@@ -587,11 +587,14 @@ void MainWindow::wireModel()
         refreshTransport();
         positionEmptyState();
         publishRenderPlan();
-        // Sync A/B fader + mode from the model (undo, bus commands).
+        // Sync A/B fader + mode from the model (undo, bus commands) and push
+        // them to the engine as RT parameter commands (P4).
         abFader_->blockSignals(true);
         abFader_->setValue(model_.project().ab.fader);
         abFader_->blockSignals(false);
         abFader_->setMode(model_.project().ab.mode);
+        engine_.setAbFader(model_.project().ab.fader);
+        engine_.setAbMode(model_.project().ab.mode == QLatin1String("split"));
     });
     connect(transport_, &Transport::playheadChanged, this, [this](int64_t) { refreshTransport(); });
     connect(transport_, &Transport::playingChanged, this, [this](bool on) {
@@ -804,6 +807,7 @@ bool MainWindow::reopenAudioDevice()
     engine_.setLoop(transport_->loop(), transport_->loopStart(), transport_->loopEnd());
     engine_.seek(transport_->playhead());
     engine_.setAbFader(model_.project().ab.fader);
+    engine_.setAbMode(model_.project().ab.mode == QLatin1String("split"));
     if (transport_->playing()) {
         if (!engine_.start()) {
             engine_.close();
@@ -912,7 +916,15 @@ void MainWindow::publishRenderPlan()
     // files) + StreamingCache (long files); the engine owns the plan
     // afterwards (the slot frees it after the grace window).
     core::RenderPlanBuilder builder(&mediaCache_, &streamingCache_);
-    auto* plan = new core::RenderPlan(builder.build(model_.project()));
+    bool ok = true;
+    auto* plan = new core::RenderPlan(builder.build(model_.project(), &ok));
+    if (!ok) {
+        // Invalid FX coefficients / unbuildable chain: keep the last valid
+        // plan audible rather than applying a partial graph (ROADMAP §5.1).
+        delete plan;
+        toast_->show(QStringLiteral("An FX chain has invalid parameters \u2014 keeping the previous mix."), true);
+        return;
+    }
     engine_.publishPlan(plan);
 }
 
