@@ -354,9 +354,19 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
     if (media && media->frames > 0) {
         const std::shared_ptr<const core::AudioBuffer> buffer =
             mediaCache_ ? mediaCache_->find(media->path) : nullptr;
-        if (buffer && buffer->peaks.valid()) {
+        // Long-file clips carry their peaks in the StreamingCache instead
+        // (P2 task 4): a streaming entry with scanned peaks draws the same
+        // waveform without holding a whole PCM arena.
+        std::shared_ptr<core::StreamingMedia> streamMedia =
+            (!buffer && streamingCache_) ? streamingCache_->find(media->path) : nullptr;
+        const core::PeakPyramid* peaks =
+            (buffer && buffer->peaks.valid()) ? &buffer->peaks
+            : ((streamMedia && streamMedia->peaksReady && streamMedia->peaks.valid())
+                   ? &streamMedia->peaks
+                   : nullptr);
+        if (peaks) {
             const int64_t spb = std::max<int64_t>(1, int64_t(rate / pxPerSec_));
-            const core::PeakLevel& level = buffer->peaks.pickLevel(spb);
+            const core::PeakLevel& level = peaks->pickLevel(spb);
             p.setPen(QPen(th->color(QStringLiteral("waveform")), 1));
             const int c0 = int(std::max(r.left(), 0.0));
             const int c1 = int(std::min(r.right(), double(viewport()->width())));

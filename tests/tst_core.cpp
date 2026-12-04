@@ -2,6 +2,8 @@
 #include "core/commands/Commands.h"
 #include "core/media/AudioBuffer.h"
 #include "core/media/MediaCache.h"
+#include "core/media/StreamingCache.h"
+#include "core/media/StreamingRing.h"
 #include "core/media/MediaProbe.h"
 #include "core/model/Project.h"
 #include "core/model/ProjectModel.h"
@@ -1327,6 +1329,126 @@ private slots:
         odd.insert(QStringLiteral("m.wav"), makeArena(values, 44100));
         const RenderPlan wrongRate = RenderPlanBuilder(&odd).build(p);
         QCOMPARE(wrongRate.clips.size(), 0);
+    }
+
+    void streamingRingWritesReadsAndWraps()
+    {
+        StreamingRing ring(8); // 8 frames: wrap is exercised in 16 frames
+        ring.setTotalFrames(16);
+        ring.setWant(0);
+        const float src[16 * 2] = { 0.0f,0.0f, 1.0f,1.0f, 2.0f,2.0f, 3.0f,3.0f,
+                                     4.0f,4.0f, 5.0f,5.0f, 6.0f,6.0f, 7.0f,7.0f,
+                                     8.0f,8.0f, 9.0f,9.0f, 10.0f,10.0f, 11.0f,11.0f,
+                                     12.0f,12.0f, 13.0f,13.0f, 14.0f,14.0f, 15.0f,15.0f };
+        QCOMPARE(ring.writeFrames(src, 8), std::size_t(8));
+        ring.setWant(8); // consumer drains the front, producer may wrap
+        QCOMPARE(ring.writeFrames(src + 16, 8), std::size_t(8));
+        QCOMPARE(ring.writePos(), int64_t(16));
+        // After 16 writes the retained window is [8,16): a full 16-frame
+        // read gets only the tail, the front is silence (overwritten).
+        float out[16 * 2] = {};
+        ring.setWant(8);
+        QCOMPARE(ring.readFrames(8, out, 8), std::size_t(8));
+        for (int i = 0; i < 8; ++i) {
+            QCOMPARE(out[i * 2], float(8 + i));
+            QCOMPARE(out[i * 2 + 1], float(8 + i));
+        }
+        QVERIFY(ring.hasFrames(8, 8));
+        QVERIFY(!ring.hasFrames(0, 8));
+        std::fill_n(out, 32, 7.0f);
+        QCOMPARE(ring.readFrames(0, out, 8), std::size_t(0));
+        for (int i = 0; i < 16; ++i)
+            QCOMPARE(out[i], 0.0f); // underrun frame is silence, not stale
+    }
+
+    void streamingRingResetInvalidatesStaleFrames()
+    {
+        StreamingRing ring(8);
+        const float first[8 * 2] = { 1.0f,1.0f, 2.0f,2.0f, 3.0f,3.0f, 4.0f,4.0f,
+                                      5.0f,5.0f, 6.0f,6.0f, 7.0f,7.0f, 8.0f,8.0f };
+        QCOMPARE(ring.writeFrames(first, 8), std::size_t(8));
+        // Seek-like reset: the old [0,8) must not read back as new [0,8).
+        ring.resetTo(0);
+        float out[8 * 2] = {};
+        ring.setWant(0);
+        QCOMPARE(ring.readFrames(0, out, 8), std::size_t(0));
+        for (float v : out)
+            QCOMPARE(v, 0.0f);
+        // New data at the same absolute position reads back exactly.
+        const float second[8 * 2] = { 0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f,
+                                       0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f, 0.5f,0.5f };
+        ring.setWant(0);
+        QCOMPARE(ring.writeFrames(second, 8), std::size_t(8));
+        QCOMPARE(ring.readFrames(0, out, 8), std::size_t(8));
+        for (float v : out)
+            QCOMPARE(v, 0.5f);
+        // Future frames silence-fill without blocking.
+        QCOMPARE(ring.readFrames(8, out, 4), std::size_t(0));
+    }
+
+    void streamingRingPacesProducer()
+    {
+        StreamingRing ring(8);
+        ring.setWant(0);
+        std::vector<float> src(8 * 2, 1.0f);
+        QCOMPARE(ring.freeFrames(), std::size_t(8));
+        QCOMPARE(ring.writeFrames(src.data(), 8), std::size_t(8));
+        QCOMPARE(ring.freeFrames(), std::size_t(0)); // full: pump must wait
+        // Advancing the consumer frees space.
+        ring.setWant(4);
+        QCOMPARE(ring.freeFrames(), std::size_t(4));
+    }
+
+    void streamingCachePinsHoldsAndEvicts()
+    {
+        StreamingCache cache;
+        auto media = std::make_shared<StreamingMedia>();
+        media->ring = std::make_shared<StreamingRing>();
+        media->sampleRate = 48000;
+        media->totalFrames = 48000;
+        cache.insert(QStringLiteral("long.wav"), media);
+        cache.pin(QStringLiteral("long.wav"));
+        // Pinned: never evicts.
+        QCOMPARE(cache.evict(std::chrono::milliseconds(0)), 0);
+        // Unpinned but still held by the local copy: use_count 2.
+        cache.unpin(QStringLiteral("long.wav"));
+        QCOMPARE(cache.evict(std::chrono::milliseconds(0)), 0);
+        media.reset();
+        const auto now = StreamingCache::Clock::now();
+        QCOMPARE(cache.evict(std::chrono::milliseconds(100), now + std::chrono::milliseconds(200)), 1);
+        QCOMPARE(cache.size(), 0);
+        // Peaks for an evicted path are dropped, not resurrected.
+        cache.setPeaks(QStringLiteral("long.wav"), PeakPyramid{});
+        QVERIFY(!cache.contains(QStringLiteral("long.wav")));
+    }
+
+    void renderPlanBuilderSchedulesStreamingRing()
+    {
+        auto ring = std::make_shared<StreamingRing>(64);
+        ring->setTotalFrames(64);
+        // DC 0.5 across 64 frames, prefetched in full.
+        std::vector<float> pcm(64 * 2, 0.5f);
+        ring->setWant(0);
+        QCOMPARE(ring->writeFrames(pcm.data(), 64), std::size_t(64));
+        auto media = std::make_shared<StreamingMedia>();
+        media->ring = ring;
+        media->sampleRate = 48000;
+        media->totalFrames = 64;
+        StreamingCache scache;
+        scache.insert(QStringLiteral("long.wav"), media);
+
+        MediaCache empty;
+        const Project p = planProject(64, QStringLiteral("long.wav"));
+        const RenderPlan plan = RenderPlanBuilder(&empty, &scache).build(p);
+        QCOMPARE(plan.clips.size(), 1);
+        QCOMPARE(plan.clips.first().samples, static_cast<const float*>(nullptr));
+        QCOMPARE(plan.clips.first().stream, ring.get());
+        QCOMPARE(plan.clips.first().length, int64_t(64));
+        QCOMPARE(plan.streamRefs.size(), std::size_t(1));
+        QVERIFY(plan.streamRefs.front() == ring);
+        // The plan holds the ring: eviction stays blocked while published.
+        scache.unpin(QStringLiteral("long.wav"));
+        QCOMPARE(scache.evict(std::chrono::milliseconds(0)), 0);
     }
 
     void renderPlanBuilderSortsClipsAndDedupesArenas()

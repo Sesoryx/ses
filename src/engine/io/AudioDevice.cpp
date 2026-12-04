@@ -253,14 +253,19 @@ void AudioDevice::renderThroughSrc(float* dst, std::size_t frames)
 // RT: render one block of the published plan. The plan pointer is loaded once
 // per block (acquire) — the GUI may publish a new plan immediately after, and
 // that only affects the next block. With no plan published the raw mixer
-// views render, so the P1 headless tests keep working unchanged.
+// views render, so the P1 headless tests keep working unchanged. Streaming
+// underruns from the mixer fold into the same telemetry counter as soxr
+// shortfalls (DESIGN §9.2): the buffer the callback hands the device is
+// never short, silence fills the gap.
 void AudioDevice::renderProject(float* dst, std::size_t frames, int64_t head)
 {
     const core::RenderPlan* plan = slot_.acquire();
-    if (plan)
+    if (plan) {
         planMixer_.render(*plan, head, frames, dst);
-    else
+        underruns_ += planMixer_.takeUnderruns();
+    } else {
         mixer_.render(head, frames, dst);
+    }
 }
 
 void AudioDevice::notificationCallback(const ma_device_notification* n)

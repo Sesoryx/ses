@@ -78,9 +78,11 @@ QToolButton* toolButton(const QString& icon, const QString& tip, QWidget* parent
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
-    , decodePool_(&mediaCache_, model_.project().sampleRate)
+    , decodePool_(&mediaCache_, model_.project().sampleRate, this, &decodeThreads_)
+    , streamingPool_(&streamingCache_, model_.project().sampleRate, this, &decodeThreads_)
 {
     setObjectName(QStringLiteral("MainWindow"));
+    decodeThreads_.setMaxThreadCount(2); // DESIGN §3: two decode workers total
     resize(1280, 800);
     setAcceptDrops(true);
 
@@ -293,6 +295,7 @@ void MainWindow::buildEditor(QWidget* central)
     timeline_ = new TimelineWidget(&model_, transport_, content);
     timeline_->setSnap(settings_.snap);
     timeline_->setMediaCache(&mediaCache_); // decoded peak LODs (P1 task 5)
+    timeline_->setStreamingCache(&streamingCache_); // long-file scan peaks (P2 task 4)
     ch->addWidget(headers_);
     ch->addWidget(timeline_, 1);
     ev->addWidget(content, 1);
@@ -599,6 +602,20 @@ void MainWindow::wireModel()
                 toast_->show(QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), error), true);
             });
 
+    // P2 task 4: long-file prefetch — the ring is publishable immediately,
+    // scan peaks refresh the timeline, failures are honest toasts.
+    connect(&streamingPool_, &engine::StreamingPrefetchPool::ready, this,
+            [this](const QString& path) {
+                streamingCache_.pin(path);
+                publishRenderPlan();
+            });
+    connect(&streamingPool_, &engine::StreamingPrefetchPool::peaksReady, this,
+            [this](const QString&) { timeline_->viewport()->update(); });
+    connect(&streamingPool_, &engine::StreamingPrefetchPool::failed, this,
+            [this](const QString& path, const QString& error) {
+                toast_->show(QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), error), true);
+            });
+
     connect(timeline_, &TimelineWidget::selectionChanged, this, [this](const QStringList& ids) {
         ai_->setSelectionScope(ids);
         selectionLabel_->setText(ids.isEmpty() ? QStringLiteral("no selection")
@@ -819,9 +836,10 @@ void MainWindow::splitAtPlayhead()
 
 void MainWindow::publishRenderPlan()
 {
-    // GUI thread only. The builder reads the project + MediaCache; the engine
-    // owns the plan afterwards (the slot frees it after the grace window).
-    core::RenderPlanBuilder builder(&mediaCache_);
+    // GUI thread only. The builder reads the project + MediaCache (short
+    // files) + StreamingCache (long files); the engine owns the plan
+    // afterwards (the slot frees it after the grace window).
+    core::RenderPlanBuilder builder(&mediaCache_, &streamingCache_);
     auto* plan = new core::RenderPlan(builder.build(model_.project()));
     engine_.publishPlan(plan);
 }
@@ -868,7 +886,17 @@ void MainWindow::importFiles(const QStringList& paths)
         c.timelineStart = model_.project().duration();
 
         model_.push(new core::ImportMediaCommand(&model_, m, c, selectedTrackId()));
-        decodePool_.request(path); // PCM + peak LODs land off-GUI (P1 task 5)
+        // P2 task 4: long files stream through the prefetch ring (no whole
+        // PCM arena); short files keep the whole-decode path. The gate is
+        // on projected project-rate frames so a 44.1 kHz file is judged by
+        // what playback actually holds.
+        const int64_t projectFrames =
+            sampleRate > 0 ? frames * model_.project().sampleRate / sampleRate : frames;
+        if (engine::shouldStream(projectFrames)) {
+            streamingPool_.request(path, projectFrames, model_.project().sampleRate);
+        } else {
+            decodePool_.request(path); // PCM + peak LODs land off-GUI (P1 task 5)
+        }
         ++imported;
         if (sampleRate != model_.project().sampleRate)
             toast_->show(QStringLiteral("%1 is %2 Hz — decoded at the %3 Hz project rate")
@@ -934,6 +962,7 @@ void MainWindow::dropEvent(QDropEvent* ev)
 void MainWindow::closeEvent(QCloseEvent* ev)
 {
     recovery_->cancel();
+    streamingPool_.waitForDone();
     engine_.close();
     settings_.save();
     ev->accept();

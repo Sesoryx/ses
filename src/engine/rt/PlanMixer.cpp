@@ -38,6 +38,11 @@ inline float fadeGainAt(const core::PlanClip& clip, int64_t src) noexcept
 
 } // namespace
 
+PlanMixer::PlanMixer()
+    : streamScratch_(kStreamScratchFrames * 2, 0.0f)
+{
+}
+
 void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
                        std::size_t frames, float* output) const noexcept
 {
@@ -49,7 +54,8 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
     for (const core::PlanClip& clip : plan.clips) {
         if (used >= kMaxClips)
             break; // bounded scratch: the plan builder caps at kMaxClips
-        if (clip.muted || !clip.samples || clip.length <= 0)
+        const bool streaming = clip.stream != nullptr;
+        if (clip.muted || clip.length <= 0 || (!streaming && !clip.samples))
             continue;
 
         std::size_t outOffset = 0;
@@ -77,14 +83,45 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
         const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
         const float leftPan = pan > 0.0f ? 1.0f - pan : 1.0f;
         const float rightPan = pan < 0.0f ? 1.0f + pan : 1.0f;
-        const float* src = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
 
-        for (std::size_t i = 0; i < count; ++i) {
-            const float g = gain * fadeGainAt(clip, sourceOffset + i);
-            const float left = src[i * 2];
-            const float right = src[i * 2 + 1];
-            output[(outOffset + i) * 2] += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
-            output[(outOffset + i) * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
+        if (streaming) {
+            // Long-file path (P2 task 4): pull the block from the prefetch
+            // ring. The requested absolute source is published first so the
+            // producer paces itself (it never overwrites unread data).
+            const int64_t want = clip.sourceOffset + static_cast<int64_t>(sourceOffset);
+            clip.stream->setWant(want);
+            std::size_t done = 0;
+            bool underran = false;
+            while (done < count) {
+                const std::size_t chunk = count - done < kStreamScratchFrames
+                                              ? count - done
+                                              : kStreamScratchFrames;
+                const std::size_t got = clip.stream->readFrames(
+                    want + static_cast<int64_t>(done), streamScratch_.data(), chunk);
+                if (got < chunk)
+                    underran = true; // silence for the missing tail (DESIGN §4.3)
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    const float g = gain * fadeGainAt(clip, sourceOffset + done + i);
+                    const float left = streamScratch_[i * 2];
+                    const float right = streamScratch_[i * 2 + 1];
+                    output[(outOffset + done + i) * 2]
+                        += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
+                    output[(outOffset + done + i) * 2 + 1]
+                        += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
+                }
+                done += chunk;
+            }
+            if (underran)
+                underruns_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const float* src = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
+            for (std::size_t i = 0; i < count; ++i) {
+                const float g = gain * fadeGainAt(clip, sourceOffset + i);
+                const float left = src[i * 2];
+                const float right = src[i * 2 + 1];
+                output[(outOffset + i) * 2] += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
+                output[(outOffset + i) * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
+            }
         }
         ++used;
     }
@@ -94,7 +131,7 @@ bool PlanMixer::silentAt(const core::RenderPlan& plan, long long playhead,
                           std::size_t frames) const noexcept
 {
     for (const core::PlanClip& clip : plan.clips) {
-        if (clip.muted || !clip.samples || clip.length <= 0)
+        if (clip.muted || clip.length <= 0 || (!clip.stream && !clip.samples))
             continue;
         if (playhead < clip.end() && clip.timelineStart < playhead + static_cast<long long>(frames))
             return false;

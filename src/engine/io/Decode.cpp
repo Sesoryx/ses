@@ -307,19 +307,27 @@ bool probeFile(const QString& path, int& sampleRate, int& channels, int64_t& fra
     return sampleRate > 0 && channels > 0;
 }
 
-DecodePool::DecodePool(core::MediaCache* cache, int targetRate, QObject* parent)
+DecodePool::DecodePool(core::MediaCache* cache, int targetRate, QObject* parent,
+                       QThreadPool* sharedPool)
     : QObject(parent)
     , cache_(cache)
     , targetRate_(targetRate > 0 ? targetRate : 48000)
 {
-    pool_.setMaxThreadCount(2); // DESIGN §3: decode pool, two workers
+    if (sharedPool) {
+        pool_ = sharedPool;
+    } else {
+        ownedPool_ = std::make_unique<QThreadPool>();
+        ownedPool_->setMaxThreadCount(2); // DESIGN §3: decode pool, two workers
+        pool_ = ownedPool_.get();
+    }
 }
 
 DecodePool::~DecodePool()
 {
     // Workers must be done before the object goes away; queued completions
     // still pending on this context are dropped by ~QObject.
-    pool_.waitForDone();
+    if (pool_)
+        pool_->waitForDone();
 }
 
 void DecodePool::request(const QString& path)
@@ -332,7 +340,7 @@ void DecodePool::request(const QString& path)
         return;
     inFlight_.insert(path);
 
-    pool_.start([this, path] {
+    pool_->start([this, path] {
         auto buffer = std::make_shared<core::AudioBuffer>();
         DecodedAudio decoded;
         QString error;
@@ -354,7 +362,8 @@ void DecodePool::request(const QString& path)
 
 void DecodePool::waitForDone()
 {
-    pool_.waitForDone();
+    if (pool_)
+        pool_->waitForDone();
     // Deliver the completions already posted to this object so the cache is
     // fully landed when we return.
     QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);

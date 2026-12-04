@@ -4,10 +4,14 @@
 // Models), quiet status bar. Widgets-only, styled entirely by QSS.
 
 #include "core/media/MediaCache.h"
+#include "core/media/StreamingCache.h"
 #include "core/model/ProjectModel.h"
 #include "core/persistence/Settings.h"
 #include "engine/Engine.h"
 #include "engine/io/Decode.h"
+#include "engine/io/StreamingDecode.h"
+
+#include <QThreadPool>
 
 #include <QMainWindow>
 
@@ -41,6 +45,8 @@ public:
     core::ProjectModel& model() { return model_; }
     core::MediaCache& mediaCache() { return mediaCache_; }
     engine::DecodePool& decodePool() { return decodePool_; }
+    core::StreamingCache& streamingCache() { return streamingCache_; }
+    engine::StreamingPrefetchPool& streamingPool() { return streamingPool_; }
     Transport* transport() const { return transport_; }
     TimelineWidget* timeline() const { return timeline_; }
     AbFader* abFader() const { return abFader_; }
@@ -88,7 +94,10 @@ private:
     core::ProjectModel model_;
     engine::DeviceEngine engine_;
     core::MediaCache mediaCache_; // decoded arenas (GUI-side, DESIGN §4.3)
+    QThreadPool decodeThreads_; // one 2-thread budget for both pools (DESIGN §3)
     engine::DecodePool decodePool_;
+    core::StreamingCache streamingCache_; // long-file rings + scan peaks (P2 task 4)
+    engine::StreamingPrefetchPool streamingPool_;
     Transport* transport_ = nullptr;
     DeviceRecovery* recovery_ = nullptr;
 

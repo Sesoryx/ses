@@ -7,18 +7,20 @@
 // deeply immutable after publish — clip views, fade lengths, automation
 // breakpoints and raw `const float*` pointers into MediaCache arenas.
 //
-// Media arenas are owned by the GUI-side core::MediaCache. A plan holds raw
-// pointers, so the GUI must not drop a plan that still points into an arena
-// the cache could evict: RenderPlan::bufferRefs() hands the slot a
-// shared_ptr per arena at publish time (GUI thread only, before the atomic
-// swap), and the slot's reclaim() clears them after the grace period. That
-// keeps the MediaCache use_count() > 1 while any live or retired plan
-// references the arena, which is exactly the DESIGN §4.3 eviction rule.
+// Media arenas are owned by the GUI-side core::MediaCache (short files)
+// and long-file StreamingRings by core::StreamingCache (P2 task 4). A plan
+// holds raw pointers, so the GUI must not drop a plan that still points
+// into an arena/ring the cache could evict: bufferRefs/streamRefs hand
+// the slot a shared_ptr per source at publish time (GUI thread only,
+// before the atomic swap), and the slot's reclaim() clears them after the
+// grace period. That keeps the caches' use_count() > 1 while any live or
+// retired plan references the source, exactly the DESIGN §4.3 rule.
 //
 // Qt6::Core + std only — no engine, no GUI. Golden-render tests consume the
 // same structs the RT mixer does.
 
 #include "core/media/AudioBuffer.h"
+#include "core/media/StreamingRing.h"
 #include "core/model/Project.h"
 
 #include <QString>
@@ -31,11 +33,15 @@
 
 namespace ses::core {
 
-// One clip scheduled onto the RT mixer: a window into an arena plus the
+// One clip scheduled onto the RT mixer: a window into an arena (short
+// files) or a streaming prefetch ring (long files, P2 task 4) plus the
 // per-sample gain math the callback applies.
 struct PlanClip {
     const float* samples = nullptr;   // interleaved stereo f32 @ the plan rate
-    int64_t arenaFrames = 0;          // frames available at `samples`
+    const StreamingRing* stream = nullptr; // long-file source; when set the
+                                           // mixer reads `stream` instead of
+                                           // `samples` (missing frames = silence)
+    int64_t arenaFrames = 0;          // frames available at `samples`/ring
     int64_t sourceOffset = 0;         // first source frame the clip window starts at
     int64_t timelineStart = 0;        // absolute project sample of the clip start
     int64_t length = 0;               // frames the clip plays
@@ -67,6 +73,8 @@ struct RenderPlan {
     // GUI-side arena holders taken at publish time (see the header note). Kept
     // alive until the slot reclaims the plan; never touched by RT.
     std::vector<std::shared_ptr<const AudioBuffer>> bufferRefs;
+    // GUI-side streaming-ring holders, same lifetime as bufferRefs.
+    std::vector<std::shared_ptr<StreamingRing>> streamRefs;
 
     bool empty() const { return clips.isEmpty(); }
 };

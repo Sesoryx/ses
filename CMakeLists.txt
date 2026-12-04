@@ -42,6 +42,7 @@ add_library(ses_core STATIC
   src/core/media/MediaProbe.cpp
   src/core/media/AudioBuffer.cpp
   src/core/media/MediaCache.cpp
+  src/core/media/StreamingCache.cpp
 )
 target_include_directories(ses_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ses_core PUBLIC Qt6::Core Qt6::Widgets)
@@ -73,6 +74,7 @@ add_library(ses_engine STATIC
   src/engine/io/miniaudio_impl.cpp
   src/engine/io/AudioDevice.cpp
   src/engine/io/Decode.cpp
+  src/engine/io/StreamingDecode.cpp
 )
 target_include_directories(ses_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # Keep the 95k-line header out of unity batches (ROADMAP §2.2).

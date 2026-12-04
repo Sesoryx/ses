@@ -5,6 +5,7 @@
 // undoable command on release (drag coalescing).
 
 #include "core/media/MediaCache.h"
+#include "core/media/StreamingCache.h"
 #include "core/model/ProjectModel.h"
 #include "ui/shell/Transport.h"
 
@@ -46,8 +47,10 @@ public:
     void selectAll();
 
     // Waveform source: decoded peak LODs in the GUI-side MediaCache (P1 task
-    // 5). Without a cache the timeline honestly draws no waveforms.
+    // 5) or, for long files, the StreamingCache scan peaks (P2 task 4).
+    // Without a cache the timeline honestly draws no waveforms.
     void setMediaCache(core::MediaCache* cache) { mediaCache_ = cache; }
+    void setStreamingCache(core::StreamingCache* cache) { streamingCache_ = cache; }
 
     int64_t sampleAtX(int viewportX) const;
     int xOfSample(int64_t sample) const;
@@ -140,6 +143,7 @@ private:
     QString hoverClip_;
     Drag hoverKind_ = Drag::None;
     core::MediaCache* mediaCache_ = nullptr; // decoded peak LODs (not owned)
+    core::StreamingCache* streamingCache_ = nullptr; // long-file peaks (not owned)
 
     // Automation gesture (P2 task 3): one pending add or one point drag, all
     // through the command catalog (Add/Move/RemoveAutomationPoint*).

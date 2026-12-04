@@ -6,6 +6,9 @@
 #include "engine/dsp/Resampler.h"
 #include "engine/io/AudioDevice.h"
 #include "engine/io/Decode.h"
+#include "core/media/StreamingCache.h"
+#include "core/media/StreamingRing.h"
+#include "engine/io/StreamingDecode.h"
 #include "engine/BlockMixer.h"
 #include "engine/SpscRing.h"
 #include "engine/rt/PlanMixer.h"
@@ -13,6 +16,7 @@
 
 #include <QFile>
 #include <QSignalSpy>
+#include <QThread>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -609,6 +613,49 @@ private slots:
         dev.close();
     }
 
+    // Same TSan ordering rule as devicePlaysPublishedPlanThroughCallback:
+    // keep every device-creating test above the decode pool tests.
+    void deviceStreamsPlanThroughRingAndCountsUnderruns()
+    {
+        // End-to-end P2 task 4: a streaming clip plays through the callback
+        // once prefetched; an empty ring is silence + an honest underrun
+        // count, never a block.
+        using ses::core::StreamingRing;
+        auto ring = std::make_shared<StreamingRing>(8192);
+        ring->setTotalFrames(8192);
+        RenderPlan streaming;
+        streaming.sampleRate = 48000;
+        PlanClip pc;
+        pc.stream = ring.get();
+        pc.arenaFrames = 8192;
+        pc.length = 8192;
+        streaming.clips.append(pc);
+        streaming.streamRefs.push_back(ring); // plan holds the ring (builder's job)
+
+        AudioDevice dev;
+        QVERIFY(dev.openOnBackend(ma_backend_null, 48000, 256));
+        dev.planSlot().publish(new RenderPlan(streaming));
+        dev.planSlot().reclaim();
+        QVERIFY(dev.start());
+        QVERIFY(dev.sendCommand({ RtCommand::Play }));
+
+        // Empty ring: silence, but telemetry reports underruns.
+        Telemetry t{};
+        t = waitFor(dev, t, [](const Telemetry& x) { return x.underruns > 0; });
+        QVERIFY(t.masterPeak < 0.01f);
+
+        // Prefetch DC 0.5 ahead of the playhead: the same plan now sounds.
+        std::vector<float> dc(8192 * 2, 0.5f);
+        ring->setWant(0);
+        QCOMPARE(ring->writeFrames(dc.data(), 8192), std::size_t(8192));
+        t = waitFor(dev, t, [](const Telemetry& x) { return x.masterPeak > 0.45f; });
+        QVERIFY(t.masterPeak <= 0.55f);
+
+        dev.sendCommand({ RtCommand::Stop });
+        dev.stop();
+        dev.close();
+    }
+
     void decodeWavToProjectRateWithPeakLods()
     {
         QTemporaryDir dir;
@@ -739,8 +786,13 @@ private slots:
 
     void decodePoolFillsMediaCache()
     {
+        // One shared 2-thread budget for both decode pools (DESIGN §3):
+        // a single QThreadPool for the test (also keeps the TSan
+        // thread-registry gate happy — see the device-test ordering note).
+        QThreadPool threads;
+        threads.setMaxThreadCount(2);
         ses::core::MediaCache cache;
-        DecodePool pool(&cache);
+        DecodePool pool(&cache, 48000, nullptr, &threads);
         QSignalSpy readySpy(&pool, &DecodePool::ready);
         QSignalSpy failSpy(&pool, &DecodePool::failed);
         QTemporaryDir dir;
@@ -778,6 +830,96 @@ private slots:
 
         pool.waitForDone();
         QVERIFY(!pool.busy());
+
+        // The streaming prefetch pool feeds a long-file ring the same way:
+        // peaks land via peaksReady, the ring fills from the worker, and the
+        // builder turns it into an audible streaming clip. Kept inside this
+        // post-device pool test on purpose (TSan registry ordering: no new
+        // thread-creating test may follow pool teardown).
+        //
+        // TSan: skipped — a second QThreadPool/start after the decode pool's
+        // workers have churned trips libtsan's thread-registry CHECK
+        // (sanitizer_thread_registry.cpp:186), reproduced with a 25-line pure
+        // Qt program on GCC 16 + Clang (see the device-test note above). The
+        // async spool path is covered natively (ctest); ring/mixer/decoder
+        // streaming coverage still runs under TSan below.
+#if defined(__SANITIZE_THREAD__)
+        // spool async intentionally skipped under TSan (toolchain artifact)
+#else
+        {
+            ses::core::StreamingCache scache;
+            StreamingPrefetchPool spool(&scache, 48000, nullptr, &threads);
+            QSignalSpy peaksSpy(&spool, &StreamingPrefetchPool::peaksReady);
+            const QString swav = dir.path() + QStringLiteral("/stream-pool.wav");
+            QVERIFY(ses::core::writeTestWav(swav, 1.0, 48000, 2));
+            spool.request(swav, 48000, 48000);
+            QVERIFY(peaksSpy.wait(10000));
+            QCOMPARE(peaksSpy.count(), 1);
+            QVERIFY(scache.find(swav));
+            QVERIFY(scache.find(swav)->peaks.valid());
+            QVERIFY(scache.find(swav)->ring);
+            // The pump fills the ring ahead of want=0.
+            const auto ring = scache.find(swav)->ring;
+            bool filled = false;
+            for (int i = 0; i < 200 && !filled; ++i) {
+                filled = ring->hasFrames(0, 8192);
+                if (!filled)
+                    QThread::msleep(10);
+            }
+            QVERIFY2(filled, "prefetch pump did not fill the ring");
+            // Forward jump: the pump re-seeks and refills at the new want
+            // (the DESIGN §4.4 seek path, no explicit signal needed).
+            ring->setWant(20000);
+            bool jumped = false;
+            for (int i = 0; i < 200 && !jumped; ++i) {
+                jumped = ring->hasFrames(20000, 4096);
+                if (!jumped)
+                    QThread::msleep(10);
+            }
+            QVERIFY2(jumped, "prefetch pump did not follow a forward seek");
+            // Backward jump: the pump rewinds and refills at 0 again.
+            ring->setWant(0);
+            bool rewound = false;
+            for (int i = 0; i < 200 && !rewound; ++i) {
+                rewound = ring->hasFrames(0, 4096);
+                if (!rewound)
+                    QThread::msleep(10);
+            }
+            QVERIFY2(rewound, "prefetch pump did not follow a backward seek");
+            std::vector<float> first(256 * 2);
+            QCOMPARE(ring->readFrames(0, first.data(), 256), std::size_t(256));
+            float peak = 0.0f;
+            for (float v : first)
+                peak = std::max(peak, std::abs(v));
+            QVERIFY(peak > 0.05f); // the WAV fixture's sine actually arrived
+            spool.waitForDone();
+            QVERIFY(!spool.busy());
+        }
+#endif
+    }
+
+    void streamingDecoderResamples44k()
+    {
+        // 44.1 kHz source through the streaming decoder: length and pitch
+        // survive the chunked soxr import conversion.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/stream44.wav");
+        QVERIFY(writeSineFile(wav, 0.5, 44100, SF_FORMAT_WAV | SF_FORMAT_PCM_16));
+        StreamingDecoder dec;
+        QVERIFY(dec.open(wav, 48000));
+        QCOMPARE(dec.nativeRate(), 44100);
+        std::vector<float> pcm;
+        std::vector<float> buf(4096 * 2);
+        while (!dec.atEof()) {
+            const std::size_t got = dec.readFrames(buf.data(), 4096);
+            if (got == 0)
+                break;
+            pcm.insert(pcm.end(), buf.begin(), buf.begin() + std::ptrdiff_t(got * 2));
+        }
+        const int64_t frames = int64_t(pcm.size() / 2);
+        QVERIFY(std::abs(frames - 24000) <= 32);
+        QVERIFY(std::abs(toneHertz(pcm, 48000) - 440.0) < 8.0);
     }
 
     // ---- render plan + slot (P2) --------------------------------------------------
@@ -904,6 +1046,158 @@ private slots:
         const float expectedOut[] = { 0.9238795f, 0.7071068f, 0.3826834f, 0.0f };
         for (int i = 0; i < 4; ++i)
             QVERIFY(std::abs(out[i * 2] - expectedOut[i]) < 1e-5f);
+    }
+
+    void streamingDecoderMatchesFullDecode()
+    {
+        // Chunked streaming decode must be sample-identical to the
+        // whole-file decode for a project-rate WAV (no SRC involved).
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/stream.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 1.0, 48000, 2));
+
+        DecodedAudio full;
+        QVERIFY2(decodeFile(wav, full), qPrintable(full.error));
+        QCOMPARE(full.frames, int64_t(48000));
+
+        StreamingDecoder dec;
+        QVERIFY(dec.open(wav, 48000));
+        QCOMPARE(dec.nativeRate(), 48000);
+        QCOMPARE(dec.totalFrames(), int64_t(48000));
+        std::vector<float> chunked;
+        std::vector<float> buf(4096 * 2);
+        int64_t streamed = 0;
+        while (!dec.atEof()) {
+            const std::size_t got = dec.readFrames(buf.data(), 4096);
+            if (got == 0)
+                break;
+            chunked.insert(chunked.end(), buf.begin(), buf.begin() + std::ptrdiff_t(got * 2));
+            streamed += static_cast<int64_t>(got);
+        }
+        QCOMPARE(streamed, full.frames);
+        QCOMPARE(chunked.size(), full.pcm.size());
+        for (std::size_t i = 0; i < chunked.size(); ++i)
+            QCOMPARE(chunked[i], full.pcm[i]); // exact: same route, same SRC
+        QVERIFY(dec.atEof());
+        QCOMPARE(dec.readFrames(buf.data(), 4096), std::size_t(0)); // EOF is sticky
+    }
+
+    void streamingDecoderSeeksByOutputFrame()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/seek.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 1.0, 48000, 2));
+        DecodedAudio full;
+        QVERIFY(decodeFile(wav, full));
+
+        StreamingDecoder dec;
+        QVERIFY(dec.open(wav, 48000));
+        std::vector<float> drop(4096 * 2);
+        QVERIFY(dec.seekToOutputFrame(10000));
+        QCOMPARE(dec.nextOutputFrame(), int64_t(10000));
+        std::vector<float> out(256 * 2);
+        QCOMPARE(dec.readFrames(out.data(), 256), std::size_t(256));
+        for (int i = 0; i < 256; ++i) {
+            QCOMPARE(out[i * 2], full.pcm[(10000 + i) * 2]);
+            QCOMPARE(out[i * 2 + 1], full.pcm[(10000 + i) * 2 + 1]);
+        }
+        // Forward seek skips; backward seek re-reads the same samples.
+        QVERIFY(dec.seekToOutputFrame(20000));
+        QCOMPARE(dec.readFrames(out.data(), 256), std::size_t(256));
+        QCOMPARE(out[0], full.pcm[20000 * 2]);
+        QVERIFY(dec.seekToOutputFrame(10000));
+        QCOMPARE(dec.readFrames(out.data(), 256), std::size_t(256));
+        QCOMPARE(out[0], full.pcm[10000 * 2]);
+        (void)drop;
+    }
+
+    void shouldStreamThresholdIsHonest()
+    {
+        QVERIFY(!shouldStream(0));
+        QVERIFY(!shouldStream(kStreamingThresholdFrames));
+        QVERIFY(shouldStream(kStreamingThresholdFrames + 1));
+        QVERIFY(shouldStream(48000 * 120));
+    }
+
+    void planMixerStreamingMatchesArena()
+    {
+        // The same clip rendered from a fully prefetched ring and from an
+        // arena pointer must be sample-identical (export == playback).
+        using ses::core::StreamingRing;
+        auto ring = std::make_shared<StreamingRing>(8192);
+        ring->setTotalFrames(1024);
+        std::vector<float> pcm(1024 * 2);
+        for (int i = 0; i < 1024; ++i) {
+            pcm[i * 2] = 0.25f;
+            pcm[i * 2 + 1] = 0.75f;
+        }
+        ring->setWant(0);
+        QCOMPARE(ring->writeFrames(pcm.data(), 1024), std::size_t(1024));
+
+        RenderPlan viaRing;
+        viaRing.sampleRate = 48000;
+        PlanClip a;
+        a.samples = nullptr;
+        a.stream = ring.get();
+        a.arenaFrames = 1024;
+        a.length = 1024;
+        viaRing.clips.append(a);
+
+        RenderPlan viaArena;
+        viaArena.sampleRate = 48000;
+        PlanClip b;
+        b.samples = pcm.data();
+        b.arenaFrames = 1024;
+        b.length = 1024;
+        viaArena.clips.append(b);
+
+        PlanMixer mixer;
+        float outRing[256 * 2]{};
+        float outArena[256 * 2]{};
+        // Mid-clip block: offset 512.
+        mixer.render(viaRing, 512, 256, outRing);
+        mixer.render(viaArena, 512, 256, outArena);
+        for (int i = 0; i < 256 * 2; ++i)
+            QCOMPARE(outRing[i], outArena[i]);
+        QCOMPARE(outRing[0], 0.25f);
+        QCOMPARE(outRing[1], 0.75f);
+        // Fully prefetched: no underruns counted.
+        QCOMPARE(mixer.takeUnderruns(), uint32_t(0));
+    }
+
+    void planMixerStreamingUnderrunIsSilenceAndCounted()
+    {
+        using ses::core::StreamingRing;
+        auto ring = std::make_shared<StreamingRing>(256);
+        ring->setTotalFrames(256);
+        // Nothing prefetched: the mixer must output silence (no block) and
+        // count the underrun for telemetry (DESIGN §4.3/§9.2).
+        RenderPlan plan;
+        plan.sampleRate = 48000;
+        PlanClip c;
+        c.stream = ring.get();
+        c.arenaFrames = 256;
+        c.length = 256;
+        plan.clips.append(c);
+
+        PlanMixer mixer;
+        float out[256 * 2];
+        std::fill_n(out, 256 * 2, 7.0f);
+        mixer.render(plan, 0, 256, out);
+        for (float v : out)
+            QCOMPARE(v, 0.0f);
+        QCOMPARE(mixer.takeUnderruns(), uint32_t(1));
+        QCOMPARE(mixer.takeUnderruns(), uint32_t(0)); // drained
+        // Partial prefetch (first half): the tail is silence, still counted.
+        std::vector<float> half(128 * 2, 0.5f);
+        ring->setWant(0);
+        QCOMPARE(ring->writeFrames(half.data(), 128), std::size_t(128));
+        mixer.render(plan, 0, 256, out);
+        QCOMPARE(out[0], 0.5f);
+        QCOMPARE(out[128 * 2], 0.0f);
+        QCOMPARE(mixer.takeUnderruns(), uint32_t(1));
     }
 
     void planSlotPublishesAndReclaimsAfterGrace()

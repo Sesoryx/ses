@@ -22,11 +22,13 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
     plan.anySolo = std::any_of(project.tracks.begin(), project.tracks.end(),
                                [](const Track& t) { return t.solo; });
 
-    // Hold the arenas on the GUI side; the plan keeps them until reclaimed.
-    // Keyed by path so the same arena is not held twice.
+    // Hold the arenas/rings on the GUI side; the plan keeps them until
+    // reclaimed. Keyed by path so a source is not held twice.
     std::vector<std::shared_ptr<const AudioBuffer>> refs;
     refs.reserve(std::size_t(project.mediaPool.size()));
+    std::vector<std::shared_ptr<StreamingRing>> streamRefs;
     QSet<QString> seenPaths;
+    QSet<QString> seenStreams;
 
     for (const Track& track : project.tracks) {
         const bool audible = plan.trackAudible(track);
@@ -40,20 +42,53 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
             std::shared_ptr<const AudioBuffer> buffer;
             if (cache_)
                 buffer = cache_->find(media->path);
-            if (!buffer || buffer->frames <= 0 || buffer->sampleRate != plan.sampleRate)
+            std::shared_ptr<StreamingMedia> streamMedia;
+            if (streamingCache_ && (!buffer || buffer->frames <= 0
+                                    || buffer->sampleRate != plan.sampleRate))
+                streamMedia = streamingCache_->find(media->path);
+            if (buffer && buffer->frames > 0
+                && buffer->sampleRate == plan.sampleRate) {
+                // Whole-arena path (short files): direct pointer into PCM.
+                if (!seenPaths.contains(media->path)) {
+                    refs.push_back(buffer);
+                    seenPaths.insert(media->path);
+                }
+                PlanClip pc;
+                pc.samples = buffer->pcm.data();
+                pc.arenaFrames = buffer->frames;
+                pc.sourceOffset = std::clamp<int64_t>(clip.sourceOffset, 0, buffer->frames);
+                pc.timelineStart = std::max<int64_t>(0, clip.timelineStart);
+                pc.length = std::clamp<int64_t>(clip.length, 0, buffer->frames - pc.sourceOffset);
+                if (pc.length <= 0)
+                    continue;
+                pc.gain = clip.gain;
+                pc.pan = track.pan;
+                pc.muted = false; // already resolved into `audible`
+                pc.fadeIn = clip.fadeIn;
+                pc.fadeOut = clip.fadeOut;
+                plan.clips.append(std::move(pc));
+                continue;
+            }
+            if (!streamMedia || !streamMedia->ring
+                || streamMedia->totalFrames <= 0
+                || streamMedia->sampleRate != plan.sampleRate)
                 continue; // undecoded or not at the project rate: honest silence
 
-            if (!seenPaths.contains(media->path)) {
-                refs.push_back(buffer);
-                seenPaths.insert(media->path);
+            // Streaming path (long files): the mixer pulls from the ring.
+            // Missing prefetch is silence per block (an underrun), never a
+            // build failure — playback starts as soon as any data lands.
+            const int64_t total = streamMedia->totalFrames;
+            if (!seenStreams.contains(media->path)) {
+                streamRefs.push_back(streamMedia->ring);
+                seenStreams.insert(media->path);
             }
-
             PlanClip pc;
-            pc.samples = buffer->pcm.data();
-            pc.arenaFrames = buffer->frames;
-            pc.sourceOffset = std::clamp<int64_t>(clip.sourceOffset, 0, buffer->frames);
+            pc.samples = nullptr;
+            pc.stream = streamMedia->ring.get();
+            pc.arenaFrames = total;
+            pc.sourceOffset = std::clamp<int64_t>(clip.sourceOffset, 0, total);
             pc.timelineStart = std::max<int64_t>(0, clip.timelineStart);
-            pc.length = std::clamp<int64_t>(clip.length, 0, buffer->frames - pc.sourceOffset);
+            pc.length = std::clamp<int64_t>(clip.length, 0, total - pc.sourceOffset);
             if (pc.length <= 0)
                 continue;
             pc.gain = clip.gain;
@@ -74,6 +109,7 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
                      });
 
     plan.bufferRefs = std::move(refs);
+    plan.streamRefs = std::move(streamRefs);
     return plan;
 }
 

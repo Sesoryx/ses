@@ -12,13 +12,34 @@
 
 #include "core/render/RenderPlan.h"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace ses::engine {
 
 class PlanMixer {
 public:
     static constexpr std::size_t kMaxClips = 64;
+    // Streaming-ring scratch chunk in frames (one master-SRC demand block is
+    // 8192 project frames; larger blocks are looped over this scratch).
+    static constexpr std::size_t kStreamScratchFrames = 8192;
+
+    PlanMixer();
+
+    // Streaming underruns counted since the last takeUnderruns(). The
+    // counter is incremented on the render (RT) thread and may be drained
+    // from that same thread (AudioDevice) — atomic only so tests that peek
+    // from the GUI thread stay race-free.
+    uint32_t takeUnderruns() noexcept
+    {
+        return underruns_.exchange(0, std::memory_order_relaxed);
+    }
+    uint32_t underruns() const noexcept
+    {
+        return underruns_.load(std::memory_order_relaxed);
+    }
 
     // Renders [playhead, playhead+frames) of `plan` into `output` (interleaved
     // stereo, replaced). `plan` must stay alive and immutable for the whole
@@ -29,6 +50,10 @@ public:
     // True when no clip in the plan overlaps [playhead, playhead+frames).
     bool silentAt(const core::RenderPlan& plan, long long playhead,
                   std::size_t frames) const noexcept;
+
+private:
+    mutable std::vector<float> streamScratch_; // RT-owned after the ctor
+    mutable std::atomic<uint32_t> underruns_{0};
 };
 
 } // namespace ses::engine

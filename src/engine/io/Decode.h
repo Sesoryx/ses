@@ -44,11 +44,14 @@ bool probeFile(const QString& path, int& sampleRate, int& channels,
                int64_t& frames, QString& error);
 
 // Async decode pool: fills the GUI-side MediaCache off the GUI thread.
+// May share its QThreadPool with the streaming prefetch pool (one 2-thread
+// decode budget, DESIGN §3) via sharedPool — pass the same pool to both.
 class DecodePool : public QObject {
     Q_OBJECT
 public:
     explicit DecodePool(core::MediaCache* cache, int targetRate = 48000,
-                        QObject* parent = nullptr);
+                        QObject* parent = nullptr,
+                        QThreadPool* sharedPool = nullptr);
     ~DecodePool() override;
 
     // Decode path into the cache. A cached path emits ready() immediately;
@@ -71,7 +74,8 @@ private:
 
     core::MediaCache* cache_ = nullptr;
     int targetRate_ = 48000;
-    QThreadPool pool_;
+    QThreadPool* pool_ = nullptr; // shared or owned (ownedPool_)
+    std::unique_ptr<QThreadPool> ownedPool_;
     QSet<QString> inFlight_;
 };
 
