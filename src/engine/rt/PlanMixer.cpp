@@ -4,6 +4,7 @@
 
 #include "engine/rt/PlanMixer.h"
 
+#include "core/render/Automation.h"
 #include "core/render/FadeCurve.h"
 
 #include <algorithm>
@@ -81,8 +82,24 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
 
         const float gain = std::isfinite(clip.gain) ? clip.gain : 0.0f;
         const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
-        const float leftPan = pan > 0.0f ? 1.0f - pan : 1.0f;
-        const float rightPan = pan < 0.0f ? 1.0f + pan : 1.0f;
+        const float trackGain = std::isfinite(clip.trackGain) ? clip.trackGain : 0.0f;
+        // Per-sample track stage (DESIGN §4.2/§4.6): clip gain x the
+        // track.gain automation (fallback: static track gain) x fades; pan
+        // likewise from track.pan automation. Stateless, allocation-free;
+        // the math is the golden-tested core::automationValueAt, so RT and
+        // the bounce agree exactly. Empty lanes read the statics.
+        const auto sampleGain = [&](int64_t src) -> float {
+            const float autoGain = float(core::automationValueAt(
+                clip.gainAutomation, trackGain, clip.timelineStart + src));
+            return gain * (std::isfinite(autoGain) ? autoGain : 0.0f) * fadeGainAt(clip, src);
+        };
+        const auto samplePan = [&](int64_t src, float& leftPan, float& rightPan) {
+            const float autoPan = float(core::automationValueAt(
+                clip.panAutomation, pan, clip.timelineStart + src));
+            const float ap = std::isfinite(autoPan) ? std::clamp(autoPan, -1.0f, 1.0f) : 0.0f;
+            leftPan = ap > 0.0f ? 1.0f - ap : 1.0f;
+            rightPan = ap < 0.0f ? 1.0f + ap : 1.0f;
+        };
 
         if (streaming) {
             // Long-file path (P2 task 4): pull the block from the prefetch
@@ -101,7 +118,10 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
                 if (got < chunk)
                     underran = true; // silence for the missing tail (DESIGN §4.3)
                 for (std::size_t i = 0; i < chunk; ++i) {
-                    const float g = gain * fadeGainAt(clip, sourceOffset + done + i);
+                    const int64_t src = int64_t(sourceOffset + done + i);
+                    const float g = sampleGain(src);
+                    float leftPan = 0.0f, rightPan = 0.0f;
+                    samplePan(src, leftPan, rightPan);
                     const float left = streamScratch_[i * 2];
                     const float right = streamScratch_[i * 2 + 1];
                     output[(outOffset + done + i) * 2]
@@ -114,17 +134,32 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
             if (underran)
                 underruns_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const float* src = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
+            const float* samples = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
             for (std::size_t i = 0; i < count; ++i) {
-                const float g = gain * fadeGainAt(clip, sourceOffset + i);
-                const float left = src[i * 2];
-                const float right = src[i * 2 + 1];
+                const int64_t src = int64_t(sourceOffset + i);
+                const float g = sampleGain(src);
+                float leftPan = 0.0f, rightPan = 0.0f;
+                samplePan(src, leftPan, rightPan);
+                const float left = samples[i * 2];
+                const float right = samples[i * 2 + 1];
                 output[(outOffset + i) * 2] += (std::isfinite(left) ? left : 0.0f) * g * leftPan;
                 output[(outOffset + i) * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * g * rightPan;
             }
         }
         ++used;
     }
+}
+
+std::vector<float> PlanMixer::renderOffline(const core::RenderPlan& plan, std::size_t frames) const
+{
+    constexpr std::size_t kBlock = 256;
+    std::vector<float> out(frames * 2, 0.0f);
+    for (std::size_t done = 0; done < frames;) {
+        const std::size_t chunk = std::min(frames - done, kBlock);
+        render(plan, static_cast<long long>(done), chunk, out.data() + done * 2);
+        done += chunk;
+    }
+    return out;
 }
 
 bool PlanMixer::silentAt(const core::RenderPlan& plan, long long playhead,

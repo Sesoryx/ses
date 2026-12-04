@@ -8,6 +8,7 @@
 #include "core/model/Project.h"
 #include "core/model/ProjectModel.h"
 #include "core/persistence/Settings.h"
+#include "core/render/Automation.h"
 #include "core/render/FadeCurve.h"
 #include "core/render/RenderPlan.h"
 #include "core/render/RenderPlanBuilder.h"
@@ -1449,6 +1450,74 @@ private slots:
         // The plan holds the ring: eviction stays blocked while published.
         scache.unpin(QStringLiteral("long.wav"));
         QCOMPARE(scache.evict(std::chrono::milliseconds(0)), 0);
+    }
+
+    void automationValueAtIsGolden()
+    {
+        // Linear ramp, held flat outside the first/last point.
+        const QVector<AutomationPoint> ramp{ AutomationPoint{ 0, 0.0, QStringLiteral("linear") },
+                                             AutomationPoint{ 48000, 1.0, QStringLiteral("linear") } };
+        QCOMPARE(automationValueAt(ramp, 0.33, -1), 0.0);
+        QCOMPARE(automationValueAt(ramp, 0.33, 0), 0.0);
+        QCOMPARE(automationValueAt(ramp, 0.33, 24000), 0.5);
+        QCOMPARE(automationValueAt(ramp, 0.33, 48000), 1.0);
+        QCOMPARE(automationValueAt(ramp, 0.33, 96000), 1.0); // held
+
+        // Step holds the left value until the right point.
+        const QVector<AutomationPoint> step{ AutomationPoint{ 0, 0.2, QStringLiteral("step") },
+                                             AutomationPoint{ 100, 0.8, QStringLiteral("linear") } };
+        QCOMPARE(automationValueAt(step, 0.0, 99), 0.2);
+        QCOMPARE(automationValueAt(step, 0.0, 100), 0.8);
+
+        // Exp ramps in the log domain: the midpoint of 0.25 -> 1.0 is 0.5.
+        const QVector<AutomationPoint> expLane{ AutomationPoint{ 0, 0.25, QStringLiteral("exp") },
+                                               AutomationPoint{ 100, 1.0, QStringLiteral("linear") } };
+        QVERIFY(std::abs(automationValueAt(expLane, 0.0, 50) - 0.5) < 1e-12);
+        // Exp with a non-positive endpoint falls back to linear.
+        const QVector<AutomationPoint> expFallback{ AutomationPoint{ 0, 0.0, QStringLiteral("exp") },
+                                                   AutomationPoint{ 100, 1.0, QStringLiteral("linear") } };
+        QCOMPARE(automationValueAt(expFallback, 0.0, 50), 0.5);
+
+        // Unknown curves interpolate linearly; an empty lane reads its default.
+        const QVector<AutomationPoint> odd{ AutomationPoint{ 0, 0.0, QStringLiteral("bogus") },
+                                            AutomationPoint{ 100, 1.0, QStringLiteral("linear") } };
+        QCOMPARE(automationValueAt(odd, 0.0, 50), 0.5);
+        const QVector<AutomationPoint> empty;
+        QCOMPARE(automationValueAt(empty, 0.7, 12345), 0.7);
+    }
+
+    void renderPlanBuilderBakesTrackGainAndAutomation()
+    {
+        const QVector<float> values{ 0.5f, 0.5f };
+        MediaCache cache;
+        cache.insert(QStringLiteral("m.wav"), makeArena(values));
+
+        Project p = planProject(2);
+        p.tracks.first().gain = 0.4;
+        p.tracks.first().pan = -0.3;
+        AutomationLane gainLane;
+        gainLane.id = QStringLiteral("g");
+        gainLane.target = QStringLiteral("track.gain");
+        gainLane.defaultValue = 1.0;
+        gainLane.points.append(AutomationPoint{ 100, 0.9, QStringLiteral("linear") });
+        gainLane.points.append(AutomationPoint{ 0, 0.1, QStringLiteral("linear") }); // unsorted on purpose
+        p.tracks.first().automation.append(gainLane);
+        AutomationLane emptyPanLane;
+        emptyPanLane.id = QStringLiteral("p");
+        emptyPanLane.target = QStringLiteral("track.pan");
+        emptyPanLane.defaultValue = 0.2;
+        p.tracks.first().automation.append(emptyPanLane); // empty: bakes as no automation
+
+        const RenderPlan plan = RenderPlanBuilder(&cache).build(p);
+        QCOMPARE(plan.clips.size(), 1);
+        const PlanClip& pc = plan.clips.first();
+        QCOMPARE(pc.trackGain, 0.4f);
+        QCOMPARE(pc.pan, -0.3f);
+        QCOMPARE(pc.gainAutomation.size(), 2);
+        QVERIFY(pc.gainAutomation[0].t < pc.gainAutomation[1].t); // the builder sorts
+        QCOMPARE(pc.gainAutomation[0].value, 0.1);
+        QCOMPARE(pc.gainAutomation[1].value, 0.9);
+        QVERIFY(pc.panAutomation.isEmpty());
     }
 
     void renderPlanBuilderSortsClipsAndDedupesArenas()

@@ -47,6 +47,13 @@ public:
     void render(const core::RenderPlan& plan, long long playhead,
                 std::size_t frames, float* output) const noexcept;
 
+    // Offline loop over the same mixer (DESIGN §4.7 "export == playback"):
+    // renders `frames` samples from playhead 0 in 256-frame blocks and
+    // returns the full stereo buffer. Non-RT (allocates) — used by the P4
+    // bounce and by golden-render tests.
+    std::vector<float> renderOffline(const core::RenderPlan& plan,
+                                     std::size_t frames) const;
+
     // True when no clip in the plan overlaps [playhead, playhead+frames).
     bool silentAt(const core::RenderPlan& plan, long long playhead,
                   std::size_t frames) const noexcept;

@@ -45,8 +45,16 @@ struct PlanClip {
     int64_t sourceOffset = 0;         // first source frame the clip window starts at
     int64_t timelineStart = 0;        // absolute project sample of the clip start
     int64_t length = 0;               // frames the clip plays
-    float gain = 1.0f;                // clip gain (track gain/multipliers are NOT baked here)
-    float pan = 0.0f;                 // -1 .. 1
+    float gain = 1.0f;                // clip gain
+    float pan = 0.0f;                 // static track pan, -1 .. 1
+    // Static track gain (DESIGN §4.2 per-track stage) plus the baked
+    // track.gain/track.pan automation lanes (absolute timeline samples,
+    // sorted by t). Empty arrays read the statics, so plans built before
+    // automation existed keep rendering unchanged. Lane semantics live in
+    // core/render/Automation.h; an empty lane bakes as "no automation".
+    float trackGain = 1.0f;
+    QVector<AutomationPoint> gainAutomation;
+    QVector<AutomationPoint> panAutomation;
     bool muted = false;
     Fade fadeIn;
     Fade fadeOut;

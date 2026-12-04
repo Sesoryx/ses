@@ -13,6 +13,33 @@
 
 namespace ses::core {
 
+namespace {
+
+// The first lane with `target`, if any. Build-time only: the plan carries
+// one gain and one pan lane per clip, whatever stray lanes the project has.
+const AutomationLane* laneFor(const Track& track, const QString& target)
+{
+    for (const AutomationLane& lane : track.automation)
+        if (lane.target == target)
+            return &lane;
+    return nullptr;
+}
+
+// Copy a lane's points into plan form: absolute timeline samples, sorted by
+// t (JSON loads are not guaranteed sorted). An empty lane bakes as "no
+// automation" (empty array), so playback falls back to the static value.
+QVector<AutomationPoint> bakeLane(const AutomationLane* lane)
+{
+    if (!lane || lane->points.isEmpty())
+        return {};
+    QVector<AutomationPoint> points = lane->points;
+    std::sort(points.begin(), points.end(),
+              [](const AutomationPoint& a, const AutomationPoint& b) { return a.t < b.t; });
+    return points;
+}
+
+} // namespace
+
 RenderPlan RenderPlanBuilder::build(const Project& project)
 {
     RenderPlan plan;
@@ -46,6 +73,14 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
             if (streamingCache_ && (!buffer || buffer->frames <= 0
                                     || buffer->sampleRate != plan.sampleRate))
                 streamMedia = streamingCache_->find(media->path);
+            // Per-track stage (DESIGN §4.2): bake the static gain/pan and the
+            // track.gain/track.pan automation lanes onto every clip.
+            const auto fillTrackStage = [](PlanClip& pc, const Track& track) {
+                pc.trackGain = float(track.gain);
+                pc.gainAutomation = bakeLane(laneFor(track, QStringLiteral("track.gain")));
+                pc.panAutomation = bakeLane(laneFor(track, QStringLiteral("track.pan")));
+            };
+
             if (buffer && buffer->frames > 0
                 && buffer->sampleRate == plan.sampleRate) {
                 // Whole-arena path (short files): direct pointer into PCM.
@@ -63,12 +98,14 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
                     continue;
                 pc.gain = clip.gain;
                 pc.pan = track.pan;
+                fillTrackStage(pc, track);
                 pc.muted = false; // already resolved into `audible`
                 pc.fadeIn = clip.fadeIn;
                 pc.fadeOut = clip.fadeOut;
                 plan.clips.append(std::move(pc));
                 continue;
             }
+
             if (!streamMedia || !streamMedia->ring
                 || streamMedia->totalFrames <= 0
                 || streamMedia->sampleRate != plan.sampleRate)
@@ -93,6 +130,7 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
                 continue;
             pc.gain = clip.gain;
             pc.pan = track.pan;
+            fillTrackStage(pc, track);
             pc.muted = false; // already resolved into `audible`
             pc.fadeIn = clip.fadeIn;
             pc.fadeOut = clip.fadeOut;

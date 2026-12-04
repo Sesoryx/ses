@@ -1,6 +1,7 @@
 #include "ui/timeline/TimelineWidget.h"
 
 #include "core/commands/Commands.h"
+#include "core/render/Automation.h"
 #include "core/render/FadeCurve.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -20,7 +21,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <optional>
 
 namespace ses::ui {
 
@@ -683,56 +683,28 @@ void TimelineWidget::drawAutomation(QPainter& p)
             // Polyline across the visible span, held flat outside the first
             // and last point; "step" segments render as a staircase, the rest
             // as straight ramps.
-            auto sampleValue = [&](int64_t t) -> std::optional<double> {
-                if (lane->points.isEmpty())
-                    return std::nullopt;
-                if (t <= lane->points.first().t)
-                    return lane->points.first().value;
-                if (t >= lane->points.last().t)
-                    return lane->points.last().value;
-                for (int k = 0; k + 1 < lane->points.size(); ++k) {
-                    const auto& a = lane->points[k];
-                    const auto& b = lane->points[k + 1];
-                    if (a.t <= t && t <= b.t) {
-                        if (b.t == a.t)
-                            return b.value;
-                        const double frac = double(t - a.t) / double(b.t - a.t);
-                        return a.value + frac * (b.value - a.value);
-                    }
-                }
-                return std::nullopt;
-            };
-
+            // Polyline sampled from the shared core evaluator, one value per
+            // visible column, so the drawn curve matches what the mixer and
+            // bounce render (linear/step/exp, held flat outside the range).
+            p.setPen(QPen(laneColor, 1.4));
             QPointF prev;
             bool have = false;
-            auto lineTo = [&](int64_t t, double v) {
-                const QPointF pt(xOfSample(t), valueToY(s.rect, range, v));
+            for (int x = 0; x < W; ++x) {
+                const int64_t t = sampleAtX(x);
+                if (t < s0 || t > s1)
+                    continue;
+                const QPointF pt(xOfSample(t),
+                               valueToY(s.rect, range,
+                                        core::automationValueAt(lane->points,
+                                         lane->defaultValue, t)));
                 if (!have) {
                     prev = pt;
                     have = true;
-                    return;
+                    continue;
                 }
                 p.drawLine(prev, pt);
                 prev = pt;
-            };
-            p.setPen(QPen(laneColor, 1.4));
-            for (int k = 0; k < lane->points.size(); ++k) {
-                const auto& pt = lane->points[k];
-                if (pt.t > s1)
-                    break;
-                if (k == 0 && pt.t > s0)
-                    lineTo(s0, *sampleValue(s0)); // held value entering the view
-                if (pt.curve == QLatin1String("step") && k + 1 < lane->points.size()) {
-                    lineTo(pt.t, pt.value);
-                    lineTo(lane->points[k + 1].t, pt.value); // flat until the next point
-                } else {
-                    lineTo(pt.t, pt.value);
-                }
             }
-            if (have && lane->points.last().t < s0)
-                lineTo(s1, lane->points.last().value); // wholly left of the view
-            else if (have && lane->points.last().t < s1)
-                lineTo(s1, lane->points.last().value); // held value leaving the view
 
             // Points; the one under a live gesture draws at its preview spot.
             for (int k = 0; k < lane->points.size(); ++k) {

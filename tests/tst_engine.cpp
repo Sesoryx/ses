@@ -1048,6 +1048,140 @@ private slots:
             QVERIFY(std::abs(out[i * 2] - expectedOut[i]) < 1e-5f);
     }
 
+    void planMixerAppliesTrackGainAndAutomation()
+    {
+        PlanMixer mixer;
+        float out[8 * 2];
+        resetArena(std::vector<float>(8 * 2, 1.0f)); // DC: gains read directly
+
+        const auto clipWith = [&](const std::vector<ses::core::AutomationPoint>& gainLane,
+                                  const std::vector<ses::core::AutomationPoint>& panLane,
+                                  float trackGain, float clipGain, float staticPan) {
+            RenderPlan plan;
+            plan.sampleRate = 48000;
+            PlanClip pc;
+            pc.samples = arena.data();
+            pc.arenaFrames = 8;
+            pc.length = 8;
+            pc.trackGain = trackGain;
+            pc.gain = clipGain;
+            pc.pan = staticPan;
+            pc.gainAutomation = QVector<ses::core::AutomationPoint>(gainLane.begin(), gainLane.end());
+            pc.panAutomation = QVector<ses::core::AutomationPoint>(panLane.begin(), panLane.end());
+            plan.clips.append(pc);
+            return plan;
+        };
+
+        // Static track gain multiplies alongside clip gain; no lane needed.
+        mixer.render(clipWith({}, {}, 0.5f, 0.25f, 0.0f), 0, 8, out);
+        QVERIFY(std::abs(out[0] - 0.125f) < 1e-6f);
+        QVERIFY(std::abs(out[1] - 0.125f) < 1e-6f);
+
+        // A linear gain lane overrides the static value and ramps per sample.
+        mixer.render(clipWith({ { 0, 0.25, QStringLiteral("linear") }, { 8, 1.0, QStringLiteral("linear") } },
+                              {}, 0.5f, 1.0f, 0.0f),
+                     0, 8, out);
+        QVERIFY(std::abs(out[0 * 2] - 0.25f) < 1e-6f);      // lane start, not the 0.5 static
+        QVERIFY(std::abs(out[4 * 2] - 0.625f) < 1e-6f);
+        QVERIFY(std::abs(out[7 * 2] - 0.90625f) < 1e-6f);
+
+        // A step lane holds the left value until the next point.
+        mixer.render(clipWith({ { 0, 0.5, QStringLiteral("step") }, { 4, 1.0, QStringLiteral("linear") } },
+                              {}, 1.0f, 1.0f, 0.0f),
+                     0, 8, out);
+        QVERIFY(std::abs(out[0 * 2] - 0.5f) < 1e-6f);
+        QVERIFY(std::abs(out[3 * 2] - 0.5f) < 1e-6f);
+        QVERIFY(std::abs(out[4 * 2] - 1.0f) < 1e-6f);
+        QVERIFY(std::abs(out[7 * 2] - 1.0f) < 1e-6f); // held past the last point
+
+        // A pan lane ramps the balance; the static pan is only the fallback.
+        mixer.render(clipWith({}, { { 0, 0.0, QStringLiteral("linear") }, { 8, 1.0, QStringLiteral("linear") } },
+                              1.0f, 1.0f, 0.0f),
+                     0, 8, out);
+        QVERIFY(std::abs(out[0 * 2] - 1.0f) < 1e-6f); // pan 0: both full
+        QVERIFY(std::abs(out[4 * 2] - 0.5f) < 1e-6f); // pan 0.5: left at half
+        QVERIFY(std::abs(out[4 * 2 + 1] - 1.0f) < 1e-6f); // right stays full
+
+        // The same lane on a streaming clip reads the same values (RT == bounce).
+        ses::core::StreamingRing ring(16);
+        ring.setTotalFrames(16);
+        const std::vector<float> dc(16 * 2, 1.0f);
+        ring.setWant(0);
+        QCOMPARE(ring.writeFrames(dc.data(), 16), std::size_t(16));
+        RenderPlan streamPlan;
+        streamPlan.sampleRate = 48000;
+        PlanClip sc;
+        sc.stream = &ring;
+        sc.arenaFrames = 16;
+        sc.length = 16;
+        sc.trackGain = 1.0f;
+        sc.gain = 1.0f;
+        sc.gainAutomation = QVector<ses::core::AutomationPoint>{ { 0, 0.25, QStringLiteral("linear") },
+                                                                   { 8, 1.0, QStringLiteral("linear") } };
+        streamPlan.clips.append(sc);
+        mixer.render(streamPlan, 0, 8, out);
+        QVERIFY(std::abs(out[0 * 2] - 0.25f) < 1e-6f);
+        QVERIFY(std::abs(out[4 * 2] - 0.625f) < 1e-6f);
+        QVERIFY(std::abs(out[7 * 2] - 0.90625f) < 1e-6f);
+    }
+
+    void renderOfflineMatchesBlockRenderGolden()
+    {
+        // Hand-built plan (the builder half is pinned in tst_core): DC arenas
+        // make every expected sample exact. The offline loop must match the
+        // RT block render bit-for-bit — export == playback (DESIGN §4.7).
+        const std::vector<float> half(2048 * 2, 0.5f);
+        const std::vector<float> one(2048 * 2, 1.0f);
+        RenderPlan plan;
+        plan.sampleRate = 48000;
+        PlanClip a;
+        a.samples = half.data();
+        a.arenaFrames = 2048;
+        a.timelineStart = 0;
+        a.length = 1024;
+        a.gain = 1.0f;
+        a.trackGain = 1.0f;
+        a.gainAutomation = QVector<ses::core::AutomationPoint>{ { 0, 0.0, QStringLiteral("linear") },
+                                                                   { 1024, 1.0, QStringLiteral("linear") } };
+        plan.clips.append(a);
+        PlanClip b;
+        b.samples = one.data();
+        b.arenaFrames = 2048;
+        b.timelineStart = 256;
+        b.length = 768;
+        b.gain = 1.0f;
+        b.trackGain = 1.0f;
+        plan.clips.append(b);
+
+        PlanMixer mixer;
+        const std::vector<float> offline = mixer.renderOffline(plan, 2048);
+        QCOMPARE(offline.size(), std::size_t(4096));
+        // Golden values: 0.5 x ramp + the companion clip 256..1023.
+        QCOMPARE(offline[0 * 2], 0.0f);      // the ramp starts silent
+        QCOMPARE(offline[256 * 2], 1.125f);  // 0.125 + 1.0
+        QCOMPARE(offline[512 * 2], 1.25f);   // 0.25 + 1.0
+        QCOMPARE(offline[1024 * 2], 0.0f);   // both clips ended
+
+        // Manual 256-frame block renders stitch the same bytes — the loop
+        // seam cannot drift by even one sample.
+        std::vector<float> manual(4096, 0.0f);
+        for (std::size_t block = 0; block < 2048; block += 256)
+            mixer.render(plan, static_cast<long long>(block), 256, manual.data() + block * 2);
+        QCOMPARE(manual.size(), offline.size());
+        std::size_t mismatch = offline.size();
+        for (std::size_t i = 0; i < offline.size(); ++i)
+            if (manual[i] != offline[i]) {
+                mismatch = i;
+                break;
+            }
+        QVERIFY2(mismatch == offline.size(),
+                 qPrintable(QStringLiteral("block/offline seam differs at float %1").arg(mismatch)));
+
+        // Deterministic, and an empty bounce is a valid empty buffer.
+        QVERIFY(mixer.renderOffline(plan, 2048) == offline);
+        QVERIFY(mixer.renderOffline(plan, 0).empty());
+    }
+
     void streamingDecoderMatchesFullDecode()
     {
         // Chunked streaming decode must be sample-identical to the
