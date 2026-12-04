@@ -700,6 +700,45 @@ private slots:
         engine.stop();
     }
 
+    // Same TSan ordering rule as devicePlaysPublishedPlanThroughCallback:
+    // keep every device-creating test above the decode pool tests.
+    void deviceReportsPerTrackPeakAndRms()
+    {
+        // End-to-end P4 metering: a structured plan through the null-backend
+        // callback must carry per-track peak/RMS plus master RMS in telemetry.
+        const std::vector<float> dc(48000 * 2, 0.5f); // DC 0.5, 1 s
+        AudioDevice dev;
+        QVERIFY(dev.openOnBackend(ma_backend_null, 48000, 256));
+        dev.planSlot().publish(new RenderPlan(structuredPlan({ dc }, { 2 })));
+        QVERIFY(dev.start());
+        QVERIFY(dev.sendCommand({ RtCommand::Play }));
+
+        Telemetry t{};
+        t = waitFor(dev, t, [](const Telemetry& x) {
+            return x.trackCount == 1 && x.trackPeak[0] > 0.45f;
+        });
+        QVERIFY(t.trackPeak[0] <= 0.55f);
+        QVERIFY(t.trackFrames > 0);
+        // DC through an identity chain: RMS == peak (both channels, both
+        // senses of the DC value). Master RMS rides the device-rate output.
+        QVERIFY(std::abs(t.trackRms[0] - t.trackPeak[0]) < 0.02f);
+        QVERIFY(t.masterRms > 0.3f);
+        QVERIFY(t.masterRms <= t.masterPeak + 0.02f);
+
+        // Stopping drops the meters to silence (no frozen live level).
+        // Only the Stop command: the pump keeps running (as Transport::stop
+        // does) so silence telemetry still flows while parked.
+        QVERIFY(dev.sendCommand({ RtCommand::Stop }));
+        Telemetry s{};
+        s = waitFor(dev, t, [](const Telemetry& x) {
+            return x.masterPeak < 0.01f && x.masterRms < 0.01f && x.trackCount == 0;
+        });
+        QVERIFY(s.masterPeak < 0.01f);
+        QVERIFY(s.trackCount == 0);
+        dev.stop();
+        dev.close();
+    }
+
     void decodeWavToProjectRateWithPeakLods()
     {
         QTemporaryDir dir;
@@ -1437,6 +1476,116 @@ private slots:
         // A second reclaim is idempotent (no double free).
         slot.reclaim();
         QCOMPARE(slot.current(), second);
+    }
+
+    // ---- P4 slice 3: per-track peak/RMS metering -----------------------------------
+
+    void planMixerReportsPerTrackPeakAndRms()
+    {
+        // DC 0.5 on track 0, silence on track 1: peak == RMS == 0.5 on the
+        // sounding track (post-chain, pre-A/B), silence on the other.
+        const std::vector<float> dc(256 * 2, 0.5f);
+        const std::vector<float> silence(256 * 2, 0.0f);
+        const RenderPlan plan = structuredPlan({ dc, silence }, { 2, 2 });
+
+        PlanMixer mixer;
+        mixer.snapAb(0.5f, PlanMixer::AbMode::Crossfade);
+        float out[256 * 2];
+        mixer.render(plan, 0, 256, out);
+
+        PlanMixer::TrackMeterSnapshot m;
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.trackCount, uint8_t(2));
+        QCOMPARE(m.frames, uint32_t(256));
+        QCOMPARE(m.peak[0], 0.5f);
+        QCOMPARE(m.rms[0], 0.5f);
+        QCOMPARE(m.peak[1], 0.0f);
+        QCOMPARE(m.rms[1], 0.0f);
+
+        // A take resets: nothing folded since the last snapshot.
+        PlanMixer::TrackMeterSnapshot empty;
+        mixer.takeTrackMeters(empty);
+        QCOMPARE(empty.trackCount, uint8_t(0));
+        QCOMPARE(empty.frames, uint32_t(0));
+    }
+
+    void planMixerRmsMatchesSineGolden()
+    {
+        // 440 Hz sine at 0.5 amplitude: RMS = peak / sqrt(2). The fixture
+        // spans whole cycles (4800 frames = 44 cycles at 440 Hz/48 kHz is
+        // not integral, so assert a tolerance, not bit equality).
+        const std::vector<float> tone = makeTone(48000, 0.1); // 4800 frames
+        const RenderPlan plan = structuredPlan({ tone }, { 2 });
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        std::vector<float> out(tone.size());
+        mixer.render(plan, 0, tone.size() / 2, out.data());
+        PlanMixer::TrackMeterSnapshot m;
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.trackCount, uint8_t(1));
+        QCOMPARE(m.frames, uint32_t(4800));
+        QVERIFY(std::abs(m.peak[0] - 0.5f) < 0.01f);
+        QVERIFY(std::abs(m.rms[0] - 0.5f / float(M_SQRT2)) < 0.01f);
+        QVERIFY(m.rms[0] < m.peak[0]); // RMS of AC never exceeds peak
+    }
+
+    void planMixerMetersFoldAcrossBlocks()
+    {
+        // Two 256-frame renders (DC 0.5, then DC 0.25) fold into one
+        // snapshot: peak is the max, RMS is the power mean over 512 frames.
+        const std::vector<float> hot(256 * 2, 0.5f);
+        const std::vector<float> quiet(256 * 2, 0.25f);
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        float out[256 * 2];
+        mixer.render(structuredPlan({ hot }, { 2 }), 0, 256, out);
+        mixer.render(structuredPlan({ quiet }, { 2 }), 0, 256, out);
+        PlanMixer::TrackMeterSnapshot m;
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.frames, uint32_t(512));
+        QCOMPARE(m.peak[0], 0.5f);
+        const float expected = float(std::sqrt((0.25 + 0.0625) / 2.0)); // ~0.395
+        QVERIFY(std::abs(m.rms[0] - expected) < 1e-5f);
+    }
+
+    void planMixerMetersArePostChain()
+    {
+        // A 0.5-gain insert on the track bus halves the metered level: the
+        // reduction point is after the track FX chain, not at the clips.
+        const std::vector<float> dc(256 * 2, 0.5f);
+        RenderPlan plan = structuredPlan({ dc }, { 2 });
+        ses::core::FxSpec gain;
+        gain.kind = ses::core::FxSpec::Kind::Gain;
+        gain.gain = 0.5f;
+        plan.mix.tracks[0].fx.push_back(gain);
+        PlanMixer mixer;
+        mixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        float out[256 * 2];
+        mixer.render(plan, 0, 256, out);
+        PlanMixer::TrackMeterSnapshot m;
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.peak[0], 0.25f);
+        QCOMPARE(m.rms[0], 0.25f);
+    }
+
+    void planMixerMetersIdleForUnstructuredPlans()
+    {
+        // Hand-built raw-sum plans have no track buses: honest absence.
+        resetArena(std::vector<float>(256 * 2, 0.5f));
+        PlanMixer mixer;
+        float out[256 * 2];
+        mixer.render(singleClipPlan(0), 0, 256, out);
+        PlanMixer::TrackMeterSnapshot m;
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.trackCount, uint8_t(0));
+        QCOMPARE(m.frames, uint32_t(0));
+
+        // The offline bounce must not report live meters either.
+        const std::vector<float> bounce = mixer.renderOffline(singleClipPlan(0), 256);
+        QCOMPARE(bounce.size(), std::size_t(512));
+        mixer.takeTrackMeters(m);
+        QCOMPARE(m.trackCount, uint8_t(0));
+        QCOMPARE(m.frames, uint32_t(0));
     }
 
     // ---- P4 slice 1: A/B buses, FX chains, master chain ------------------------------

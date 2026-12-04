@@ -608,10 +608,16 @@ void MainWindow::wireModel()
         loopBtn_->blockSignals(false);
     });
 
-    // P1 task 4: the 30 Hz telemetry drain (Transport) feeds the master meter.
+    // P1 task 4 + P4: the 30 Hz telemetry drain (Transport) feeds the master
+    // and per-track meters (peak bar + RMS tick). Values are reduced off the
+    // widget path; the panel only displays them.
     mixer_->setMeteringEnabled(!transport_->previewMode());
     connect(transport_, &Transport::telemetryUpdated, this,
-            [this](const engine::Telemetry& t) { mixer_->setMasterPeak(t.masterPeak); });
+            [this](const engine::Telemetry& t) {
+                mixer_->setMasterLevels(t.masterPeak, t.masterRms);
+                for (int i = 0; i < t.trackCount; ++i)
+                    mixer_->setTrackLevels(i, t.trackPeak[i], t.trackRms[i]);
+            });
     // P1 task 7: close/reopen on the GUI thread with bounded backoff. The
     // transport freezes (not silent preview) while the output is unavailable.
     connect(transport_, &Transport::deviceEvent, recovery_, &DeviceRecovery::handleEvent);

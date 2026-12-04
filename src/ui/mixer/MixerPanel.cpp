@@ -44,7 +44,7 @@ LevelMeter::LevelMeter(QWidget* parent)
 void LevelMeter::setMeteringEnabled(bool on)
 {
     metering_ = on;
-    level_ = hold_ = 0.0;
+    level_ = rms_ = hold_ = 0.0;
     holdAge_ = 0;
     clip_ = false;
     if (!on)
@@ -54,17 +54,24 @@ void LevelMeter::setMeteringEnabled(bool on)
 
 void LevelMeter::setPeak(float linearPeak)
 {
+    setLevels(linearPeak, linearPeak);
+}
+
+void LevelMeter::setLevels(float linearPeak, float linearRms)
+{
     if (!metering_)
         return; // honest idle: no metering, no signal
     const double p = std::clamp(double(linearPeak), 0.0, 4.0);
+    const double r = std::clamp(double(linearRms), 0.0, 4.0);
     level_ = p;
+    rms_ = r;
     if (p >= hold_) {
         hold_ = p;
         holdAge_ = 0;
     }
     if (p >= 1.0)
         clip_ = true;
-    if (level_ == 0.0 && hold_ == 0.0)
+    if (level_ == 0.0 && rms_ == 0.0 && hold_ == 0.0)
         return; // silence: nothing visible changes and nothing decays — no repaint
     if (!decay_.isActive())
         decay_.start();
@@ -76,15 +83,18 @@ void LevelMeter::decayTick()
     // The bar falls on its own — silence (or a dead device) can never freeze a
     // stale "live" level. Peak hold sticks ~1 s, then falls too.
     level_ *= 0.70;
+    rms_ *= 0.70;
     if (level_ < 0.0005)
         level_ = 0.0;
+    if (rms_ < 0.0005)
+        rms_ = 0.0;
     if (++holdAge_ > 30)
         hold_ *= 0.85;
     if (hold_ < 0.0005) {
         hold_ = 0.0;
         clip_ = false; // clip latch clears once the signal is fully gone
     }
-    if (level_ == 0.0 && hold_ == 0.0)
+    if (level_ == 0.0 && rms_ == 0.0 && hold_ == 0.0)
         decay_.stop();
     update();
 }
@@ -124,6 +134,14 @@ void LevelMeter::paintEvent(QPaintEvent*)
         const double y = inner.bottom() - hv * inner.height();
         p.fillRect(QRectF(inner.left(), y, inner.width(), 1.0),
                    th->color(QStringLiteral("text")));
+    }
+    // RMS tick: a short horizontal line at the RMS height, distinct from the
+    // peak bar and the peak-hold line (shape + position, not color alone).
+    const double rv = norm(rms_);
+    if (rv > 0.0) {
+        const double y = inner.bottom() - rv * inner.height();
+        p.fillRect(QRectF(inner.left(), y, inner.width(), 2.0),
+                   th->color(QStringLiteral("textSecondary")));
     }
     if (clip_)
         p.fillRect(QRectF(inner.left(), inner.top(), inner.width(), 2.0), QColor(220, 60, 50));
@@ -170,8 +188,8 @@ QWidget* MixerPanel::makeStrip(const core::Track& t)
     auto* mid = new QHBoxLayout;
     mid->setSpacing(6);
     auto* meter = new LevelMeter(frame);
-    meter->setMeteringEnabled(false); // per-track telemetry arrives in P4
-    meter->setToolTip(QStringLiteral("Per-track meters arrive with per-track telemetry (P4)"));
+    meter->setMeteringEnabled(meteringEnabled_);
+    meter->setToolTip(QStringLiteral("Track peak (bar) and RMS (tick) — live engine telemetry"));
     auto* gain = new QSlider(Qt::Vertical, frame);
     gain->setRange(0, 200);
     gain->setValue(int(t.gain * 100));
@@ -234,7 +252,7 @@ QWidget* MixerPanel::makeStrip(const core::Track& t)
     vl->addWidget(pan);
     vl->addLayout(btns);
 
-    strips_.insert(t.id, Strip{ name, db, gain, pan, mute, solo, chip });
+    strips_.insert(t.id, Strip{ name, db, meter, gain, pan, mute, solo, chip });
     return frame;
 }
 
@@ -257,7 +275,7 @@ QWidget* MixerPanel::makeMasterStrip()
     auto* mid = new QHBoxLayout;
     mid->setSpacing(6);
     masterMeter_ = new LevelMeter(frame);
-    masterMeter_->setMeteringEnabled(false); // enabled by setMeteringEnabled()
+    masterMeter_->setMeteringEnabled(meteringEnabled_); // synced by setMeteringEnabled()
     masterMeter_->setToolTip(QStringLiteral("Master meter — activates with the audio engine"));
     mid->addWidget(masterMeter_);
     auto* gain = new QSlider(Qt::Vertical, frame);
@@ -291,8 +309,11 @@ void MixerPanel::rebuild()
         delete item;
     }
     strips_.clear();
-    for (const auto& t : model_->project().tracks)
+    stripOrder_.clear();
+    for (const auto& t : model_->project().tracks) {
         layout_->addWidget(makeStrip(t));
+        stripOrder_.append(t.id);
+    }
     layout_->addWidget(makeMasterStrip());
     layout_->addStretch(1);
     refresh();
@@ -335,13 +356,39 @@ void MixerPanel::setMasterPeak(float linearPeak)
         masterMeter_->setPeak(linearPeak);
 }
 
+LevelMeter* MixerPanel::trackMeter(int trackIndex) const
+{
+    if (trackIndex < 0 || trackIndex >= stripOrder_.size())
+        return nullptr;
+    const auto it = strips_.find(stripOrder_[trackIndex]);
+    return it != strips_.end() ? it.value().meter : nullptr;
+}
+
+void MixerPanel::setMasterLevels(float linearPeak, float linearRms){
+    if (masterMeter_)
+        masterMeter_->setLevels(linearPeak, linearRms);
+}
+
+void MixerPanel::setTrackLevels(int trackIndex, float linearPeak, float linearRms)
+{
+    if (trackIndex < 0 || trackIndex >= stripOrder_.size())
+        return; // out of range (e.g. past the mixer cap): ignore, never fabricate
+    const auto it = strips_.find(stripOrder_[trackIndex]);
+    if (it != strips_.end() && it.value().meter)
+        it.value().meter->setLevels(linearPeak, linearRms);
+}
+
 void MixerPanel::setMeteringEnabled(bool on)
 {
-    if (!masterMeter_)
-        return;
-    masterMeter_->setMeteringEnabled(on);
-    masterMeter_->setToolTip(on ? QStringLiteral("Master peak — live engine telemetry")
-                                : QStringLiteral("Master meter — activates with the audio engine"));
+    meteringEnabled_ = on;
+    if (masterMeter_) {
+        masterMeter_->setMeteringEnabled(on);
+        masterMeter_->setToolTip(on ? QStringLiteral("Master peak (bar) and RMS (tick) — live engine telemetry")
+                                    : QStringLiteral("Master meter — activates with the audio engine"));
+    }
+    for (const Strip& s : strips_)
+        if (s.meter)
+            s.meter->setMeteringEnabled(on);
 }
 
 } // namespace ses::ui

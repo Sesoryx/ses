@@ -32,6 +32,7 @@
 #include <QtTest>
 
 #include <cmath>
+#include <vector>
 
 #include "core/commands/Commands.h"
 
@@ -67,7 +68,14 @@ public:
     {
         return online ? st : ses::engine::TransportState{};
     }
-    bool nextTelemetry(ses::engine::Telemetry&) override { return false; }
+    bool nextTelemetry(ses::engine::Telemetry& out) override
+    {
+        if (telemetryQueue.empty())
+            return false;
+        out = telemetryQueue.front();
+        telemetryQueue.erase(telemetryQueue.begin());
+        return true;
+    }
     bool nextDeviceEvent(ses::engine::DeviceEvent&) override { return false; }
     void publishPlan(ses::core::RenderPlan* plan) override
     {
@@ -82,6 +90,7 @@ public:
     bool online = true;
     double abFader = 0.5;
     bool abSplit = false;
+    std::vector<ses::engine::Telemetry> telemetryQueue; // drained by Transport
     int publishedPlans = 0;
     bool publishedValid = true;
     ses::engine::TransportState st;
@@ -215,12 +224,51 @@ private slots:
 
         // The master meter is the sink the 30 Hz drain feeds.
         ses::core::ProjectModel model;
+        ses::core::Track t1; t1.id = QStringLiteral("t1"); t1.name = QStringLiteral("T1");
+        ses::core::Track t2; t2.id = QStringLiteral("t2"); t2.name = QStringLiteral("T2");
+        model.insertTrack(0, t1);
+        model.insertTrack(1, t2);
         MixerPanel panel(&model);
         panel.setMeteringEnabled(true);
         QVERIFY(panel.masterMeter() != nullptr);
         QVERIFY(panel.masterMeter()->meteringEnabled());
         panel.setMasterPeak(0.25f);
         QCOMPARE(panel.masterMeter()->level(), 0.25);
+
+        // P4: peak + RMS in one call; the RMS tick is a separate value.
+        LevelMeter lr;
+        lr.setMeteringEnabled(true);
+        lr.setLevels(0.75f, 0.375f);
+        QCOMPARE(lr.level(), 0.75);
+        QCOMPARE(lr.rmsLevel(), 0.375);
+        // With metering off, levels are ignored (honest idle).
+        LevelMeter off;
+        off.setLevels(0.8f, 0.4f);
+        QCOMPARE(off.level(), 0.0);
+        QCOMPARE(off.rmsLevel(), 0.0);
+
+        // Per-track strips: levels by project track index land on that
+        // strip's meter only; out-of-range is ignored (never fabricates a
+        // meter for a track with no strip).
+        QVERIFY(panel.trackMeter(0) != nullptr);
+        QVERIFY(panel.trackMeter(1) != nullptr);
+        QVERIFY(panel.trackMeter(99) == nullptr);
+        panel.setTrackLevels(0, 0.625f, 0.3125f);
+        QCOMPARE(panel.trackMeter(0)->level(), 0.625);
+        QCOMPARE(panel.trackMeter(0)->rmsLevel(), 0.3125);
+        QCOMPARE(panel.trackMeter(1)->level(), 0.0); // untouched strip stays idle
+        panel.setTrackLevels(99, 0.9f, 0.9f); // must not crash or fabricate
+        panel.setTrackLevels(-1, 0.9f, 0.9f);
+        // Disabling metering drops every meter (master + per-track) to idle.
+        panel.setMeteringEnabled(false);
+        QCOMPARE(panel.masterMeter()->level(), 0.0);
+        QCOMPARE(panel.masterMeter()->rmsLevel(), 0.0);
+        // Re-enabling (recovery / device attached) revives them.
+        panel.setMeteringEnabled(true);
+        QVERIFY(panel.masterMeter()->meteringEnabled());
+        panel.setMasterLevels(0.5f, 0.25f);
+        QCOMPARE(panel.masterMeter()->level(), 0.5);
+        QCOMPARE(panel.masterMeter()->rmsLevel(), 0.25);
 
         // Silence decays to zero — the bar never freezes at a stale level…
         QTRY_VERIFY_WITH_TIMEOUT(m.level() == 0.0 && m.peakHold() == 0.0, 5000);
@@ -245,6 +293,48 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(updates >= 3, 2000); // several 30 Hz ticks
         QVERIFY(transport.playing());
         transport.stop();
+    }
+
+    void telemetryDrainAggregatesPeakAndRmsOffWidget()
+    {
+        // The 30 Hz window is reduced in Transport (off the widget path):
+        // peak is the window maximum, RMS the power mean. Three block
+        // entries with peaks 0.2/0.5/0.3 and RMS 0.1/0.4/0.2 aggregate to
+        // peak 0.5 and RMS sqrt((0.01+0.16+0.04)/3) ≈ 0.2646; per-track
+        // values are frame-weighted (256/256/512 project frames here).
+        ses::core::ProjectModel model;
+        FakeEngine engine;
+        Transport transport(&model, &engine);
+        ses::engine::Telemetry got{};
+        int updates = 0;
+        connect(&transport, &Transport::telemetryUpdated,
+                [&](const ses::engine::Telemetry& t) { got = t; ++updates; });
+        const auto entry = [](float masterPeak, float masterRms, float trackPeak,
+                              float trackRms, uint32_t frames) {
+            ses::engine::Telemetry t{};
+            t.playhead = 100;
+            t.masterPeak = masterPeak;
+            t.masterRms = masterRms;
+            t.trackCount = 1;
+            t.trackPeak[0] = trackPeak;
+            t.trackRms[0] = trackRms;
+            t.trackFrames = frames;
+            return t;
+        };
+        engine.telemetryQueue = { entry(0.2f, 0.1f, 0.2f, 0.1f, 256),
+                                  entry(0.5f, 0.4f, 0.5f, 0.4f, 256),
+                                  entry(0.3f, 0.2f, 0.3f, 0.2f, 512) };
+        transport.play(); // starts the 33 ms drain timer
+        QTRY_VERIFY_WITH_TIMEOUT(updates >= 1, 2000);
+        transport.stop();
+        QCOMPARE(got.masterPeak, 0.5f);
+        QVERIFY(std::abs(got.masterRms - 0.2646f) < 0.001f);
+        QCOMPARE(got.trackCount, uint8_t(1));
+        QCOMPARE(got.trackPeak[0], 0.5f);
+        // Frame-weighted: sqrt((0.01*256 + 0.16*256 + 0.04*512)/1024) ≈ 0.2499
+        QVERIFY(std::abs(got.trackRms[0] - 0.2499f) < 0.001f);
+        QCOMPARE(got.trackFrames, uint32_t(1024));
+        QCOMPARE(got.playhead, int64_t(100)); // latest, not max
     }
 
     void deviceRecoveryCoalescesEventsAndRecovers()

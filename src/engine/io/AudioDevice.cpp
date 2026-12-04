@@ -146,16 +146,42 @@ void AudioDevice::dataCallback(ma_device* dev, void* out, const void* /*in*/, ma
         std::fill_n(dst, static_cast<size_t>(frames) * 2, 0.0f);
     }
 
-    // Master peak (simple scan; per-track peak/RMS arrives in P4):
+    // Master peak + RMS (reduced on the RT thread, off the widget path).
+    // Per-track levels arrive from PlanMixer (post-chain track sums, folded
+    // across every sub-block of this callback, snapshot once here). The
+    // master scan runs on the device-rate output the user actually hears.
     float peak = 0.0f;
+    double sumsq = 0.0;
     if (playing) {
         for (ma_uint32 i = 0; i < frames * 2; ++i) {
             const float a = std::abs(dst[i]);
             if (a > peak)
                 peak = a;
+            sumsq += double(dst[i]) * double(dst[i]);
         }
     }
-    Telemetry t{head, peak, self->xruns_, self->underruns_};
+    const float masterRms =
+        playing && frames > 0 ? float(std::sqrt(sumsq / (double(frames) * 2.0))) : 0.0f;
+    Telemetry t{};
+    t.playhead = head;
+    t.masterPeak = peak;
+    t.masterRms = masterRms;
+    t.xruns = self->xruns_;
+    t.underruns = self->underruns_;
+    if (playing) {
+        PlanMixer::TrackMeterSnapshot meters;
+        self->planMixer_.takeTrackMeters(meters);
+        t.trackCount = meters.trackCount;
+        t.trackFrames = meters.frames;
+        for (int i = 0; i < meters.trackCount; ++i) {
+            t.trackPeak[i] = meters.peak[i];
+            t.trackRms[i] = meters.rms[i];
+        }
+    } else {
+        // Parked: report silence and drop any stale folded meters so a
+        // stopped meter can never freeze at its last live level.
+        self->planMixer_.clearTrackMeters();
+    }
     self->telemetry_.push(t); // dropped when full — telemetry loss is acceptable, blocking is not
 }
 

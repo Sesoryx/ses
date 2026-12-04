@@ -1,6 +1,7 @@
 #include "ui/shell/Transport.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace ses::ui {
 
@@ -121,19 +122,50 @@ void Transport::usePreviewMode()
 
 void Transport::drainEngine()
 {
-    // Aggregate one 30 Hz window per signal: latest playhead/counters, max peak.
-    // Full rings drop pushes (never block); a dropped batch is a meter tick.
+    // Aggregate one 30 Hz window per signal: latest playhead/counters, max
+    // peak, power-mean RMS (RMS values are combined in the power domain:
+    // sqrt(mean(rms^2)) for the uniform device-rate master blocks, and
+    // frame-weighted for per-track values whose project-frame counts vary
+    // on the master-SRC path). Reduction happens here, off the widget path;
+    // widgets only display the batch. Full rings drop pushes (never block);
+    // a dropped batch is a meter tick.
     engine::Telemetry batch {};
     engine::Telemetry t {};
     float peak = 0.0f;
+    double masterPower = 0.0;
+    double trackPower[32] = {};
+    double trackFramesTotal = 0.0;
+    int masterBlocks = 0;
     bool any = false;
     while (engine_->nextTelemetry(t)) {
-        batch = t;
+        batch.playhead = t.playhead;
+        batch.xruns = t.xruns;
+        batch.underruns = t.underruns;
+        batch.trackCount = t.trackCount;
         peak = std::max(peak, t.masterPeak);
+        masterPower += double(t.masterRms) * double(t.masterRms);
+        ++masterBlocks;
+        if (t.trackFrames > 0) {
+            for (int i = 0; i < t.trackCount && i < 32; ++i) {
+                batch.trackPeak[i] = std::max(batch.trackPeak[i], t.trackPeak[i]);
+                trackPower[i] += double(t.trackRms[i]) * double(t.trackRms[i])
+                                 * double(t.trackFrames);
+            }
+            trackFramesTotal += double(t.trackFrames);
+            batch.trackFrames = uint32_t(0); // recomputed below; see note
+        }
         any = true;
     }
     if (any) {
         batch.masterPeak = peak;
+        batch.masterRms = masterBlocks > 0
+                              ? float(std::sqrt(masterPower / double(masterBlocks)))
+                              : 0.0f;
+        if (trackFramesTotal > 0.0) {
+            for (int i = 0; i < batch.trackCount && i < 32; ++i)
+                batch.trackRms[i] = float(std::sqrt(trackPower[i] / trackFramesTotal));
+            batch.trackFrames = uint32_t(trackFramesTotal);
+        }
         emit telemetryUpdated(batch);
     }
     engine::DeviceEvent e {};

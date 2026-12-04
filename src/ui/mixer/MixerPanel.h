@@ -1,13 +1,15 @@
 #pragma once
 // Mixer — collapsible bottom strip panel (§10.1/§10.11). Gain fader, pan,
-// M/S, A/B routing chip per track + master strip. The master meter is fed by
-// the 30 Hz engine telemetry drain (P1 task 4); per-track meters stay honestly
-// idle until per-track telemetry exists (P4).
+// M/S, A/B routing chip per track + master strip. Per-track and master
+// meters are fed by the 30 Hz engine telemetry drain (P1 task 4, P4): the
+// RT thread reduces peak/RMS per track and the master, Transport aggregates
+// the 30 Hz window, and the widgets only display the result.
 
 #include "core/model/ProjectModel.h"
 
 #include <QHash>
 #include <QTimer>
+#include <QVector>
 #include <QWidget>
 
 class QLabel;
@@ -28,7 +30,11 @@ public:
     bool meteringEnabled() const { return metering_; }
 
     void setPeak(float linearPeak); // GUI thread, from engine telemetry
-    double level() const { return level_; } // displayed level (>1 = over full scale)
+    // Peak + RMS in one call (the telemetry batch carries both). setPeak()
+    // keeps the RMS tick at the peak for legacy callers/tests.
+    void setLevels(float linearPeak, float linearRms);
+    double level() const { return level_; } // displayed peak level (>1 = over full scale)
+    double rmsLevel() const { return rms_; } // displayed RMS level
     double peakHold() const { return hold_; }
     bool clip() const { return clip_; }
 
@@ -40,6 +46,7 @@ private:
 
     QTimer decay_;
     double level_ = 0.0;
+    double rms_ = 0.0;
     double hold_ = 0.0;
     int holdAge_ = 0;
     bool metering_ = false;
@@ -52,15 +59,22 @@ public:
     explicit MixerPanel(core::ProjectModel* model, QWidget* parent = nullptr);
 
     LevelMeter* masterMeter() const { return masterMeter_; }
+    // Per-track meter by project track index (nullptr when out of range).
+    LevelMeter* trackMeter(int trackIndex) const;
 
 public slots:
     void setMasterPeak(float linearPeak); // engine telemetry (30 Hz, via Transport)
+    void setMasterLevels(float linearPeak, float linearRms);
+    // Per-track telemetry by project track index (post-chain peak/RMS).
+    // Out-of-range indices (e.g. past the 32-track mixer cap) are ignored.
+    void setTrackLevels(int trackIndex, float linearPeak, float linearRms);
     void setMeteringEnabled(bool on);     // real engine attached → live meters
 
 private:
     struct Strip {
         QLabel* name = nullptr;
         QLabel* db = nullptr;
+        LevelMeter* meter = nullptr;
         QSlider* gain = nullptr;
         QSlider* pan = nullptr;
         QToolButton* mute = nullptr;
@@ -76,7 +90,9 @@ private:
     QWidget* container_ = nullptr;
     QHBoxLayout* layout_ = nullptr;
     QHash<QString, Strip> strips_;
+    QVector<QString> stripOrder_; // track ids in strip order (index → id)
     LevelMeter* masterMeter_ = nullptr;
+    bool meteringEnabled_ = false;
 };
 
 } // namespace ses::ui

@@ -91,6 +91,27 @@ public:
     std::vector<float> renderOffline(const core::RenderPlan& plan,
                                      std::size_t frames);
 
+    // ---- per-track metering (P4) -------------------------------------------
+    // Reduced peak/RMS per track, measured after each track's FX chain and
+    // before A/B routing. render() folds every chunk into fixed-capacity RT
+    // accumulators (no allocation, no locks); takeTrackMeters() snapshots and
+    // resets them. Called on the RT thread by AudioDevice once per device
+    // callback, so several sub-blocks (master SRC) fold into one snapshot.
+    // trackCount is 0 for unstructured (raw-sum) plans and for the BlockMixer
+    // fallback — honest absence, never fabricated meters. Tracks past the
+    // 32-track mixer cap take the loose path and have no meter (see the
+    // known boundary in the roadmap). RMS is over both channels:
+    // sqrt(mean(sample^2)) across frames*2 samples.
+    struct TrackMeterSnapshot {
+        uint8_t trackCount = 0;
+        float peak[kMaxTracks] = {};
+        float rms[kMaxTracks] = {};
+        uint32_t frames = 0; // project frames folded into peak/rms
+    };
+    void takeTrackMeters(TrackMeterSnapshot& out) noexcept;
+    // Discards any folded meters without reporting them (seek/stop, tests).
+    void clearTrackMeters() noexcept;
+
     // True when no clip in the plan overlaps [playhead, playhead+frames).
     bool silentAt(const core::RenderPlan& plan, long long playhead,
                  std::size_t frames) const noexcept;
@@ -130,6 +151,13 @@ private:
     ChainState trackState_[kMaxTracks];
     ChainState busState_[2]; // A, B
     ChainState masterState_;
+    // Per-track meter accumulators (RT-owned, fixed capacity): running peak
+    // and sum-of-squares folded by renderChunk(), snapshot by
+    // takeTrackMeters(). Sized to the mixer cap, never resized on RT.
+    float trackPeakAcc_[kMaxTracks] = {};
+    double trackSumsqAcc_[kMaxTracks] = {};
+    uint64_t trackFramesAcc_ = 0;
+    uint8_t trackCountAcc_ = 0; // metered track count of folded chunks
     float abTarget_ = 0.5f;
     float abSmoothed_ = 0.5f;
     AbMode abMode_ = AbMode::Crossfade;

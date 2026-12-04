@@ -134,6 +134,42 @@ void PlanMixer::snapAb(float x, AbMode mode) noexcept
     abMode_ = mode;
 }
 
+void PlanMixer::takeTrackMeters(TrackMeterSnapshot& out) noexcept
+{
+    out.trackCount = 0;
+    out.frames = 0;
+    for (int t = 0; t < kMaxTracks; ++t) {
+        out.peak[t] = 0.0f;
+        out.rms[t] = 0.0f;
+    }
+    // The accumulator carries no track count of its own: the count is the
+    // plan's metered track count as of the last metered chunk. It is stashed
+    // in the accumulator frame counter's companion by renderChunk via
+    // trackCountAcc_ (see below); frames == 0 means nothing was folded since
+    // the last take, so there is nothing to report.
+    if (trackFramesAcc_ == 0)
+        return;
+    out.trackCount = trackCountAcc_;
+    out.frames = static_cast<uint32_t>(trackFramesAcc_);
+    const double denom = double(trackFramesAcc_) * 2.0;
+    for (int t = 0; t < trackCountAcc_; ++t) {
+        out.peak[t] = trackPeakAcc_[t];
+        const double sumsq = trackSumsqAcc_[t];
+        out.rms[t] = sumsq > 0.0 ? float(std::sqrt(sumsq / denom)) : 0.0f;
+    }
+    clearTrackMeters();
+}
+
+void PlanMixer::clearTrackMeters() noexcept
+{
+    for (int t = 0; t < kMaxTracks; ++t) {
+        trackPeakAcc_[t] = 0.0f;
+        trackSumsqAcc_[t] = 0.0;
+    }
+    trackFramesAcc_ = 0;
+    trackCountAcc_ = 0;
+}
+
 void PlanMixer::fillFxMods(const core::PlanChain& chain, std::size_t insert,
                            long long playhead, std::size_t frames,
                            int sampleRate, core::FxMod& mod) noexcept
@@ -396,6 +432,27 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
             ++used;
         }
         runChain(bus, trackState_[t], sum, frames, playhead, plan.sampleRate);
+        // Per-track metering (P4): reduce peak + sum-of-squares over the
+        // post-chain track sum, before A/B routing. Fixed-capacity
+        // accumulators only — no allocation, no branches on the sample data
+        // beyond the finite guard the clip stage already applies. Non-finite
+        // samples cannot arrive here (the clip stage sanitises), but the
+        // guard keeps a rogue chain from poisoning the meter.
+        {
+            float peak = trackPeakAcc_[t];
+            double sumsq = trackSumsqAcc_[t];
+            for (std::size_t i = 0; i < frames * 2; ++i) {
+                const float v = sum[i];
+                if (std::isfinite(v)) {
+                    const float a = std::abs(v);
+                    if (a > peak)
+                        peak = a;
+                    sumsq += double(v) * double(v);
+                }
+            }
+            trackPeakAcc_[t] = peak;
+            trackSumsqAcc_[t] = sumsq;
+        }
         const bool toA = bus.abRoute != 1;
         const bool toB = bus.abRoute != 0;
         if (toA && toB) {
@@ -410,6 +467,10 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
             for (std::size_t i = 0; i < frames * 2; ++i)
                 busB[i] += sum[i];
         }
+    }
+    if (nTracks > 0) {
+        trackFramesAcc_ += frames; // once per chunk, shared by all tracks
+        trackCountAcc_ = uint8_t(nTracks);
     }
 
     // Loose clips (no/overflowing track bus): both buses, no track chain.
@@ -532,6 +593,10 @@ void PlanMixer::render(const core::RenderPlan& plan, long long playhead,
 
 std::vector<float> PlanMixer::renderOffline(const core::RenderPlan& plan, std::size_t frames)
 {
+    // Live meters are a playback concept: the offline loop must not fold
+    // into (or report) them, and must not accumulate stale values across
+    // repeated bounces.
+    clearTrackMeters();
     constexpr std::size_t kBlock = 256;
     std::vector<float> out(frames * 2, 0.0f);
     for (std::size_t done = 0; done < frames;) {
