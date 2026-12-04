@@ -10,6 +10,7 @@
 #include "ui/panels/HistoryPanel.h"
 #include "ui/panels/ModelManagerPanel.h"
 #include "ui/shell/DeviceRecovery.h"
+#include "ui/shell/ExportDialog.h"
 #include "ui/shell/Transport.h"
 #include "ui/theme/Icons.h"
 #include "ui/theme/ThemeManager.h"
@@ -444,9 +445,8 @@ void MainWindow::buildActions()
     retryAutosaveAct_ = make(QStringLiteral("Retry autosave"), QKeySequence(), [this] { retryAutosave(); });
     retryAutosaveAct_->setEnabled(false);
     retryAutosaveAct_->setToolTip(QStringLiteral("Clear the autosave suspension after an I/O failure"));
-    auto* exportAct = make(QStringLiteral("Export…"), QKeySequence(Qt::CTRL | Qt::Key_E), [] {});
-    exportAct->setEnabled(false);
-    exportAct->setToolTip(QStringLiteral("Offline bounce arrives in P4"));
+    auto* exportAct = make(QStringLiteral("Export…"), QKeySequence(Qt::CTRL | Qt::Key_E), [this] { openExport(); });
+    exportAct->setToolTip(QStringLiteral("Offline bounce (WAV/FLAC, 48 kHz master, Selection/Loop/Whole project)"));
     make(QStringLiteral("Quit"), QKeySequence(Qt::CTRL | Qt::Key_Q), [this] { close(); });
 
     undoAct_ = make(QStringLiteral("Undo"), QKeySequence(Qt::CTRL | Qt::Key_Z), [this] { model_.undoStack().undo(); });
@@ -914,6 +914,61 @@ void MainWindow::splitAtPlayhead()
     if (valid == 1)
         macro->setText(QStringLiteral("Split clip"));
     model_.push(macro);
+}
+
+void MainWindow::openExport()
+{
+    const core::Project& p = model_.project();
+    const int rate = p.sampleRate > 0 ? p.sampleRate : 48000;
+    const auto fmtRange = [this, rate](int64_t start, int64_t frames) {
+        return QStringLiteral("%1 – %2 (%L3 frames @ %4 kHz)")
+            .arg(timeString(start))
+            .arg(timeString(start + frames))
+            .arg(frames)
+            .arg(rate / 1000);
+    };
+
+    QVector<ExportRangeOption> ranges;
+    {
+        ExportRangeOption whole;
+        whole.label = QStringLiteral("Whole project");
+        whole.start = 0;
+        whole.frames = p.duration();
+        whole.display = fmtRange(whole.start, whole.frames);
+        ranges.append(whole);
+    }
+    if (transport_->loop() && transport_->loopEnd() > transport_->loopStart()) {
+        ExportRangeOption loop;
+        loop.label = QStringLiteral("Loop");
+        loop.start = transport_->loopStart();
+        loop.frames = transport_->loopEnd() - transport_->loopStart();
+        loop.display = fmtRange(loop.start, loop.frames);
+        ranges.append(loop);
+    }
+    {
+        int64_t selStart = INT64_MAX;
+        int64_t selEnd = INT64_MIN;
+        bool any = false;
+        for (const QString& id : timeline_->selectedClips()) {
+            const core::Clip* c = p.clipById(id);
+            if (!c)
+                continue;
+            selStart = std::min(selStart, c->timelineStart);
+            selEnd = std::max(selEnd, c->end());
+            any = true;
+        }
+        if (any && selEnd > selStart) {
+            ExportRangeOption sel;
+            sel.label = QStringLiteral("Selection");
+            sel.start = selStart;
+            sel.frames = selEnd - selStart;
+            sel.display = fmtRange(sel.start, sel.frames);
+            ranges.append(sel);
+        }
+    }
+
+    ExportDialog dlg(p, ranges, p.bitDepthExport, this);
+    dlg.exec();
 }
 
 void MainWindow::publishRenderPlan()

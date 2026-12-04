@@ -82,6 +82,7 @@ add_library(ses_engine STATIC
   src/engine/io/AudioDevice.cpp
   src/engine/io/Decode.cpp
   src/engine/io/StreamingDecode.cpp
+  src/engine/io/Export.cpp
 )
 target_include_directories(ses_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # Keep the 95k-line header out of unity batches (ROADMAP §2.2).
@@ -102,6 +103,7 @@ add_library(ses_ui STATIC
   src/ui/theme/ThemeManager.cpp
   src/ui/theme/Icons.cpp
   src/ui/shell/MainWindow.cpp
+  src/ui/shell/ExportDialog.cpp
   src/ui/shell/DeviceRecovery.cpp
   src/ui/shell/Transport.cpp
   src/ui/shell/Smoke.cpp

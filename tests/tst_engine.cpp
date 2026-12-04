@@ -6,6 +6,8 @@
 #include "engine/dsp/Resampler.h"
 #include "engine/io/AudioDevice.h"
 #include "engine/io/Decode.h"
+#include "engine/io/Export.h"
+#include "core/media/MediaCache.h"
 #include "core/media/StreamingCache.h"
 #include "core/media/StreamingRing.h"
 #include "engine/io/StreamingDecode.h"
@@ -15,6 +17,7 @@
 #include "engine/rt/RenderPlanSlot.h"
 
 #include <QFile>
+#include <QCryptographicHash>
 #include <QSignalSpy>
 #include <QThread>
 #include <QTemporaryDir>
@@ -67,6 +70,66 @@ bool writeSineFile(const QString& path, double seconds, int sampleRate, int form
 bool writeTestOgg(const QString& path, double seconds, int sampleRate)
 {
     return writeSineFile(path, seconds, sampleRate, SF_FORMAT_OGG | SF_FORMAT_VORBIS);
+}
+
+// File hash for repeated-bounce equality (ROADMAP P4).
+QString fileSha256(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    h.addData(f.readAll());
+    return QString::fromLatin1(h.result().toHex());
+}
+
+// Reads every frame of a stereo f32 file through libsndfile (export output).
+std::vector<float> readFloatFile(const QString& path, int* sampleRate = nullptr,
+                                 int* channels = nullptr, int64_t* frames = nullptr)
+{
+    SF_INFO info{};
+    SNDFILE* file = sf_open(path.toUtf8().constData(), SFM_READ, &info);
+    if (!file)
+        return {};
+    if (sampleRate)
+        *sampleRate = info.samplerate;
+    if (channels)
+        *channels = info.channels;
+    if (frames)
+        *frames = info.frames;
+    std::vector<float> out(std::size_t(info.frames) * std::size_t(info.channels));
+    sf_readf_float(file, out.data(), info.frames);
+    sf_close(file);
+    return out;
+}
+
+// Minimal project with one clip of `wav` at `timelineStart` (48 kHz).
+ ses::core::Project makeExportProject(const QString& wav, int64_t wavFrames,
+                                      int64_t timelineStart = 0)
+{
+    ses::core::Project p;
+    p.sampleRate = 48000;
+    ses::core::MediaItem m;
+    m.id = QStringLiteral("m1");
+    m.path = wav;
+    m.format = QStringLiteral("wav");
+    m.sampleRate = 48000;
+    m.channels = 2;
+    m.frames = wavFrames;
+    p.mediaPool.append(m);
+    ses::core::Track t;
+    t.id = QStringLiteral("t1");
+    t.name = QStringLiteral("VOX");
+    ses::core::Clip c;
+    c.id = QStringLiteral("c1");
+    c.mediaId = QStringLiteral("m1");
+    c.name = QFileInfo(wav).completeBaseName();
+    c.timelineStart = timelineStart;
+    c.sourceOffset = 0;
+    c.length = wavFrames;
+    t.clips.append(c);
+    p.tracks.append(t);
+    return p;
 }
 
 // seconds of 440 Hz stereo sine (0.5 amplitude) at sampleRate.
@@ -577,7 +640,8 @@ private slots:
     // pure-Qt repro (QThreadPool teardown, then pthread_create) reproduces it with
     // no ses code, so it is a toolchain artifact, not a race here. The device tests
     // (this one, deviceStreamsPlanThroughRingAndCountsUnderruns, and the P4
-    // publishRejectsInvalidPlanAndKeepsLastValidAudible) are the only tests that
+    // publishRejectsInvalidPlanAndKeepsLastValidAudible) plus the P4
+    // exportWorkerReportsProgressAndFinishes (QThreadPool) are the only tests that
     // create threads after the pool test would have run — keep them above the
     // decode tests; everything after pool teardown creates no threads.
     void devicePlaysPublishedPlanThroughCallback()
@@ -1995,6 +2059,299 @@ private slots:
         for (std::size_t i = 0; i < bounce.size(); ++i)
             QCOMPARE(blocks[i], bounce[i]);
         QVERIFY(again.renderOffline(plan, 2048) == bounce);
+    }
+
+    // ---- P4 offline export -------------------------------------------------------
+    // Export renders through the same PlanMixer at the 48 kHz master boundary
+    // with private buffers, so the file equals manual block playback exactly.
+
+    void exportWavFloatEqualsPlaybackMidRange()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.1, 48000, 2)); // 4800 frames
+        ses::core::Project p = makeExportProject(wav, 4800);
+        // Fades + a track.gain ramp make the comparison sample-indexed.
+        p.tracks[0].clips[0].fadeIn = Fade{ 480, QStringLiteral("linear"), {} };
+        p.tracks[0].clips[0].fadeOut = Fade{ 480, QStringLiteral("linear"), {} };
+        ses::core::AutomationLane gain;
+        gain.id = QStringLiteral("a1");
+        gain.target = QStringLiteral("track.gain");
+        gain.defaultValue = 1.0;
+        gain.points = QVector<ses::core::AutomationPoint>{
+            { 0, 0.5, QStringLiteral("linear") },
+            { 4800, 1.0, QStringLiteral("linear") } };
+        p.tracks[0].automation.append(gain);
+
+        // Manual playback over the private arena the exporter decodes.
+        DecodedAudio decoded;
+        QVERIFY(decodeFile(wav, decoded, 48000));
+        ses::core::MediaCache cache;
+        auto buf = std::make_shared<ses::core::AudioBuffer>();
+        buf->pcm = decoded.pcm;
+        buf->sampleRate = decoded.sampleRate;
+        buf->channels = decoded.channels;
+        buf->frames = decoded.frames;
+        buf->peaks = decoded.peaks;
+        cache.insert(wav, buf);
+        ses::core::RenderPlanBuilder builder(&cache, nullptr);
+        bool ok = false;
+        const auto plan = builder.build(p, &ok);
+        QVERIFY(ok);
+        PlanMixer mixer;
+        mixer.snapAb(float(p.ab.fader), PlanMixer::AbMode::Crossfade);
+        constexpr int64_t kStart = 1000;
+        constexpr int64_t kFrames = 2000;
+        std::vector<float> expected(kFrames * 2, 0.0f);
+        for (int64_t done = 0; done < kFrames;) {
+            const std::size_t chunk = std::size_t(std::min<int64_t>(256, kFrames - done));
+            mixer.render(plan, kStart + done, chunk, expected.data() + done * 2);
+            done += int64_t(chunk);
+        }
+        QVERIFY(std::any_of(expected.begin(), expected.end(), [](float v) { return v != 0.0f; }));
+
+        ExportOptions opts;
+        opts.destination = dir.filePath(QStringLiteral("out.wav"));
+        opts.startSample = kStart;
+        opts.frames = kFrames;
+        opts.format = ExportFormat::Wav;
+        opts.bitDepth = 32;
+        const ExportResult r = runExport(p, opts);
+        QVERIFY(r.ok);
+        QCOMPARE(r.frames, kFrames);
+        int rate = 0, ch = 0;
+        int64_t frames = 0;
+        const auto got = readFloatFile(opts.destination, &rate, &ch, &frames);
+        QCOMPARE(rate, 48000);
+        QCOMPARE(ch, 2);
+        QCOMPARE(frames, kFrames);
+        QCOMPARE(got.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            QCOMPARE(got[i], expected[i]); // float WAV is bit-exact
+    }
+
+    void exportRepeatedBounceHashIdentical()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.05, 48000, 2));
+        const ses::core::Project p = makeExportProject(wav, 2400);
+        const struct Case { ExportFormat fmt; int bits; const char* ext; } cases[] = {
+            { ExportFormat::Wav, 32, "wav" },
+            { ExportFormat::Wav, 16, "wav" },
+            { ExportFormat::Flac, 24, "flac" },
+        };
+        for (const auto& c : cases) {
+            const QString a = dir.filePath(QStringLiteral("a.") + QLatin1String(c.ext));
+            const QString b = dir.filePath(QStringLiteral("b.") + QLatin1String(c.ext));
+            ExportOptions oa, ob;
+            oa.destination = a;
+            oa.startSample = 0;
+            oa.frames = 2400;
+            oa.format = c.fmt;
+            oa.bitDepth = c.bits;
+            ob = oa;
+            ob.destination = b;
+            QVERIFY(runExport(p, oa).ok);
+            QVERIFY(runExport(p, ob).ok);
+            QCOMPARE(fileSha256(a), fileSha256(b)); // file-level repeatability
+        }
+    }
+
+    void exportPcmDitherIsDeterministicAndSeeded()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.05, 48000, 2));
+        const ses::core::Project p = makeExportProject(wav, 2400);
+        const QString a = dir.filePath(QStringLiteral("a.wav"));
+        const QString b = dir.filePath(QStringLiteral("b.wav"));
+        const QString c = dir.filePath(QStringLiteral("c.wav"));
+        ExportOptions oa;
+        oa.destination = a;
+        oa.startSample = 0;
+        oa.frames = 2400;
+        oa.format = ExportFormat::Wav;
+        oa.bitDepth = 16;
+        oa.ditherSeed = 0x12345678u;
+        ExportOptions ob = oa;
+        ob.destination = b;
+        ExportOptions oc = oa;
+        oc.destination = c;
+        oc.ditherSeed = 0x87654321u;
+        const ExportResult ra = runExport(p, oa);
+        QVERIFY(ra.ok);
+        QCOMPARE(ra.ditherSeed, 0x12345678u);
+        QCOMPARE(ra.bitDepth, 16);
+        QVERIFY(ra.bytes > 0);
+        QVERIFY(runExport(p, ob).ok);
+        QVERIFY(runExport(p, oc).ok);
+        QCOMPARE(fileSha256(a), fileSha256(b)); // same seed, same bytes
+        QVERIFY(fileSha256(a) != fileSha256(c)); // seed feeds the dither
+    }
+
+    void exportValidationAndCancellationLeaveNoFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.05, 48000, 2));
+        const ses::core::Project p = makeExportProject(wav, 2400);
+
+        // Empty range is rejected before any file exists.
+        ExportOptions empty;
+        empty.destination = dir.filePath(QStringLiteral("empty.wav"));
+        empty.startSample = 0;
+        empty.frames = 0;
+        empty.format = ExportFormat::Wav;
+        empty.bitDepth = 16;
+        QString err;
+        QVERIFY(!validateExport(p, empty, &err));
+        QVERIFY(!QFileInfo(empty.destination).exists());
+        QVERIFY(!runExport(p, empty).ok);
+        QVERIFY(!QFileInfo(empty.destination).exists());
+
+        // Missing required media (absolute path gone) is rejected pre-file.
+        ses::core::Project broken = makeExportProject(
+            dir.filePath(QStringLiteral("does-not-exist.wav")), 2400);
+        ExportOptions missing;
+        missing.destination = dir.filePath(QStringLiteral("missing.wav"));
+        missing.startSample = 0;
+        missing.frames = 100;
+        missing.format = ExportFormat::Wav;
+        missing.bitDepth = 16;
+        QVERIFY(!validateExport(broken, missing, &err));
+        QVERIFY(!runExport(broken, missing).ok);
+        QVERIFY(!QFileInfo(missing.destination).exists());
+
+        // Cancellation preserves a pre-existing destination byte-for-byte.
+        const QString sentinel = dir.filePath(QStringLiteral("sentinel.wav"));
+        {
+            QFile f(sentinel);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("SENTINEL");
+        }
+        ExportOptions cancel;
+        cancel.destination = sentinel;
+        cancel.startSample = 0;
+        cancel.frames = 2400;
+        cancel.format = ExportFormat::Wav;
+        cancel.bitDepth = 16;
+        std::atomic<bool> flag{true};
+        const ExportResult rc = runExport(p, cancel, &flag);
+        QVERIFY(rc.cancelled);
+        QFile f(sentinel);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("SENTINEL"));
+
+        // Mid-render cancellation (from the progress callback) leaves no file.
+        ExportOptions mid;
+        mid.destination = dir.filePath(QStringLiteral("mid.wav"));
+        mid.startSample = 0;
+        mid.frames = 2400;
+        mid.format = ExportFormat::Wav;
+        mid.bitDepth = 16;
+        std::atomic<bool> flag2{false};
+        const ExportResult rm = runExport(p, mid, &flag2, [&flag2](const ExportProgress&) {
+            flag2.store(true);
+        });
+        QVERIFY(rm.cancelled);
+        QVERIFY(!QFileInfo(mid.destination).exists());
+    }
+
+    void exportStreamingUnderrunCannotAlterPcm()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.05, 48000, 2));
+        const ses::core::Project p = makeExportProject(wav, 2400);
+
+        // Live ring is empty (underrun): playback over it is silence.
+        ses::core::StreamingCache scache;
+        auto ring = std::make_shared<ses::core::StreamingRing>(8192);
+        ring->setTotalFrames(2400);
+        auto sm = std::make_shared<ses::core::StreamingMedia>();
+        sm->ring = ring;
+        sm->sampleRate = 48000;
+        sm->totalFrames = 2400;
+        scache.insert(wav, sm);
+        ses::core::RenderPlanBuilder liveBuilder(nullptr, &scache);
+        bool ok = false;
+        const auto livePlan = liveBuilder.build(p, &ok);
+        QVERIFY(ok);
+        QVERIFY(!livePlan.clips.isEmpty());
+        QVERIFY(livePlan.clips.first().stream != nullptr); // ring path taken
+        PlanMixer liveMixer;
+        liveMixer.snapAb(0.0f, PlanMixer::AbMode::Crossfade);
+        std::vector<float> live(256 * 2, 7.0f);
+        liveMixer.render(livePlan, 0, 256, live.data());
+        QVERIFY(std::all_of(live.begin(), live.end(), [](float v) { return v == 0.0f; }));
+        QVERIFY(liveMixer.takeUnderruns() > 0);
+
+        // Export decodes independently: tone, not silence, equalling the arena path.
+        ExportOptions opts;
+        opts.destination = dir.filePath(QStringLiteral("out.wav"));
+        opts.startSample = 0;
+        opts.frames = 256;
+        opts.format = ExportFormat::Wav;
+        opts.bitDepth = 32;
+        QVERIFY(runExport(p, opts).ok);
+        const auto got = readFloatFile(opts.destination);
+        QCOMPARE(got.size(), live.size());
+        QVERIFY(std::any_of(got.begin(), got.end(), [](float v) { return v != 0.0f; }));
+        QVERIFY(!std::equal(got.begin(), got.end(), live.begin())); // underrun did not leak
+    }
+
+    void exportWorkerReportsProgressAndFinishes()
+    {
+        // TSan: skipped — a QThreadPool start after the decode pool's workers
+        // have churned trips libtsan's thread-registry CHECK
+        // (sanitizer_thread_registry.cpp:186), reproduced with a 25-line pure
+        // Qt program on GCC 16 (see devicePlaysPublishedPlanThroughCallback).
+        // The async worker path is covered natively (ctest); runExport itself
+        // (decode, render, file IO) runs under TSan via the sync tests above.
+#if defined(__SANITIZE_THREAD__)
+        QSKIP("QThreadPool thread-registry artifact (see note above)");
+#else
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(ses::core::writeTestWav(wav, 0.05, 48000, 2));
+        const ses::core::Project p = makeExportProject(wav, 2400);
+        ExportOptions opts;
+        opts.destination = dir.filePath(QStringLiteral("out.wav"));
+        opts.startSample = 0;
+        opts.frames = 2400;
+        opts.format = ExportFormat::Wav;
+        opts.bitDepth = 16;
+        ExportWorker worker(p, opts);
+        QSignalSpy progressSpy(&worker, &ExportWorker::progress);
+        QSignalSpy finishedSpy(&worker, &ExportWorker::finished);
+        QVERIFY(progressSpy.isValid());
+        QVERIFY(finishedSpy.isValid());
+        worker.start();
+        QTRY_VERIFY(finishedSpy.count() == 1);
+        QVERIFY(progressSpy.count() >= 1);
+        const auto r = qvariant_cast<ExportResult>(finishedSpy.at(0).at(0));
+        QVERIFY(r.ok);
+        QCOMPARE(r.destination, opts.destination);
+        QCOMPARE(r.frames, int64_t(2400));
+        int64_t lastFrames = 0;
+        qint64 lastBytes = 0;
+        for (const auto& call : progressSpy) {
+            const auto pr = qvariant_cast<ExportProgress>(call.at(0));
+            QVERIFY(pr.framesDone >= lastFrames); // never moves backward
+            QVERIFY(pr.bytesWritten >= lastBytes);
+            QVERIFY(pr.framesDone <= pr.framesTotal);
+            lastFrames = pr.framesDone;
+            lastBytes = pr.bytesWritten;
+        }
+        QVERIFY(QFileInfo(opts.destination).exists());
+#endif
     }
 
 };

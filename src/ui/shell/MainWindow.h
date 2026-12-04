@@ -107,6 +107,7 @@ private:
     void toggleSelectedTrackField(core::TrackField f);
     void removeSelection();
     void duplicateSelection();
+    void openExport();
 
     core::Settings settings_;
     core::ProjectModel model_;
