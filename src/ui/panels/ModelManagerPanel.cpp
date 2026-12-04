@@ -56,7 +56,11 @@ ModelManagerPanel::ModelManagerPanel(QWidget* parent)
         QFont nf = name->font();
         nf.setBold(true);
         name->setFont(nf);
-        auto* meta = new QLabel(QStringLiteral("%1 · %2 · %3").arg(e.packageId, e.params, e.license), card);
+        const QString modelId = e.packageId.isEmpty()
+            ? QStringLiteral("target %1").arg(e.buildTargetId)
+            : QStringLiteral("package %1 · target %2").arg(e.packageId, e.buildTargetId);
+        auto* meta = new QLabel(QStringLiteral("%1 · %2 · %3")
+                                    .arg(modelId, e.params, e.license), card);
         meta->setProperty("role", QStringLiteral("secondary"));
         meta->setWordWrap(true);
         text->addWidget(name);

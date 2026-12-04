@@ -13,7 +13,8 @@ enum class Capability { Vad, Asr, Tts, Enhance, SuperRes, VoiceConversion, Music
 struct CatalogEntry {
     Capability capability;
     QString name;        // human label shown in the UI
-    QString packageId;   // audio.cpp package id
+    QString packageId;   // downloadable package id; empty for built-in utilities
+    QString buildTargetId; // audio.cpp model target identifier
     QString params;      // verified parameter count, as published
     QString license;     // weights license
     QString sizeNote;    // honest size framing ("≈6 MB f32", "small (enhancer-only)")

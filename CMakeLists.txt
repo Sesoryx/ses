@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ses VERSION 0.1.0 LANGUAGES CXX)
+project(ses VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +21,12 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Svg Network Test)
 
 option(SES_BUILD_TESTS "Build ses tests" ON)
 option(SES_ENABLE_TSAN "Build with ThreadSanitizer (RT gate, separate build dir)" OFF)
+set(SES_AUDIOCPP_ROOT "" CACHE PATH
+  "Root of an audio.cpp v0.9.5 library archive (include/ and lib[s]/)")
+set(SES_AUDIOCPP_SOURCE_DIR "" CACHE PATH
+  "Local audio.cpp v0.9.5 source tree; takes precedence over network fetching")
+option(SES_FETCH_AUDIOCPP
+  "Fetch and build pinned audio.cpp v0.9.5 when no local source or archive is set" OFF)
 
 add_compile_options(-Wall -Wextra)
 
@@ -90,12 +96,93 @@ set_source_files_properties(src/engine/io/miniaudio_impl.cpp
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_link_libraries(ses_engine PUBLIC miniaudio ses_core PkgConfig::SNDFILE PkgConfig::SOXR)
 
-# ---- inference: catalog data only for now; audio.cpp ABI lands in P5. -------
+# ---- inference: catalog + optional in-process audio.cpp C ABI ---------------
+set(SES_AUDIOCPP_TARGET "")
+
+if(SES_AUDIOCPP_ROOT AND SES_AUDIOCPP_SOURCE_DIR)
+  message(FATAL_ERROR "Set only one of SES_AUDIOCPP_ROOT and SES_AUDIOCPP_SOURCE_DIR")
+endif()
+
+if(SES_AUDIOCPP_ROOT)
+  find_path(_ses_audio_cpp_include_dir audiocpp.h
+    PATHS "${SES_AUDIOCPP_ROOT}/include" NO_DEFAULT_PATH NO_CACHE)
+  find_library(_ses_audio_cpp_library
+    NAMES audiocpp
+    PATHS "${SES_AUDIOCPP_ROOT}/lib" "${SES_AUDIOCPP_ROOT}/libs"
+    NO_DEFAULT_PATH NO_CACHE)
+  if(NOT _ses_audio_cpp_include_dir OR NOT _ses_audio_cpp_library)
+    message(FATAL_ERROR
+      "SES_AUDIOCPP_ROOT must contain include/audiocpp.h and lib[s]/libaudiocpp")
+  endif()
+  add_library(ses_audio_cpp UNKNOWN IMPORTED GLOBAL)
+  set_target_properties(ses_audio_cpp PROPERTIES
+    IMPORTED_LOCATION "${_ses_audio_cpp_library}"
+    INTERFACE_INCLUDE_DIRECTORIES "${_ses_audio_cpp_include_dir}")
+  set(SES_AUDIOCPP_TARGET ses_audio_cpp)
+  set(SES_AUDIOCPP_INCLUDE_DIR "${_ses_audio_cpp_include_dir}")
+elseif(SES_AUDIOCPP_SOURCE_DIR OR SES_FETCH_AUDIOCPP)
+  # Keep the source build aligned with the release plan. Silero VAD is part of
+  # the framework runtime and is linked independently of this custom model list.
+  set(AUDIOCPP_BUILD_C_API ON CACHE BOOL "" FORCE)
+  set(AUDIOCPP_DEPLOYMENT_BUILD ON CACHE BOOL "" FORCE)
+  set(AUDIOCPP_MODEL_SET custom CACHE STRING "" FORCE)
+  set(AUDIOCPP_MODELS
+    "niagara_asr,sense_asr,sanotts,pocket_tts_small,builtin_audio_utils,mossformer2,audiosr,universr,meanvc2,tone_color_vc,magenta_realtime_2"
+    CACHE STRING "" FORCE)
+  set(ENGINE_ENABLE_NATIVE_CPU OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_HIP OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_WEBGPU OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_SYCL OFF CACHE BOOL "" FORCE)
+  set(ENGINE_ENABLE_METAL OFF CACHE BOOL "" FORCE)
+  set(ENGINE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENGINE_BUILD_EXTENDED_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENGINE_BUILD_MODEL_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENGINE_BUILD_WARMBENCH OFF CACHE BOOL "" FORCE)
+
+  set(_ses_previous_unity_build "${CMAKE_UNITY_BUILD}")
+  set(CMAKE_UNITY_BUILD OFF)
+  if(SES_AUDIOCPP_SOURCE_DIR)
+    set(_ses_audio_cpp_source "${SES_AUDIOCPP_SOURCE_DIR}")
+    if(NOT EXISTS "${_ses_audio_cpp_source}/CMakeLists.txt")
+      message(FATAL_ERROR "SES_AUDIOCPP_SOURCE_DIR is not an audio.cpp source tree")
+    endif()
+    add_subdirectory("${_ses_audio_cpp_source}"
+      "${CMAKE_BINARY_DIR}/_deps/audio_cpp-build" EXCLUDE_FROM_ALL)
+  else()
+    include(FetchContent)
+    FetchContent_Declare(audiocpp
+      GIT_REPOSITORY https://github.com/0xShug0/audio.cpp.git
+      GIT_TAG v0.9.5
+      GIT_SHALLOW TRUE
+      GIT_SUBMODULES_RECURSE TRUE)
+    FetchContent_MakeAvailable(audiocpp)
+    set(_ses_audio_cpp_source "${audiocpp_SOURCE_DIR}")
+  endif()
+  set(CMAKE_UNITY_BUILD "${_ses_previous_unity_build}")
+  if(NOT TARGET audiocpp)
+    message(FATAL_ERROR "audio.cpp v0.9.5 did not provide the audiocpp C ABI target")
+  endif()
+  set(SES_AUDIOCPP_TARGET audiocpp)
+  set(SES_AUDIOCPP_INCLUDE_DIR "${_ses_audio_cpp_source}/include")
+else()
+  message(STATUS
+    "audio.cpp is not configured; set SES_AUDIOCPP_ROOT, "
+    "SES_AUDIOCPP_SOURCE_DIR, or SES_FETCH_AUDIOCPP=ON to enable the C ABI")
+endif()
+
 add_library(ses_inference STATIC
   src/inference/Catalog.cpp
+  src/inference/abi/Runtime.cpp
 )
 target_include_directories(ses_inference PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ses_inference PUBLIC Qt6::Core ses_core)
+if(SES_AUDIOCPP_TARGET)
+  target_include_directories(ses_inference PRIVATE "${SES_AUDIOCPP_INCLUDE_DIR}")
+  target_link_libraries(ses_inference PUBLIC ${SES_AUDIOCPP_TARGET})
+  target_compile_definitions(ses_inference PUBLIC SES_HAS_AUDIOCPP=1)
+endif()
 
 # ---- ui: Qt Widgets + Svg, styled entirely by QSS ----------------------------
 add_library(ses_ui STATIC
@@ -137,6 +224,11 @@ if(SES_BUILD_TESTS)
   target_link_libraries(tst_persistence PRIVATE ses_core Qt6::Test)
   add_test(NAME persistence COMMAND tst_persistence)
   set_tests_properties(persistence PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  add_executable(tst_inference tests/tst_inference.cpp)
+  target_link_libraries(tst_inference PRIVATE ses_inference Qt6::Test)
+  add_test(NAME inference COMMAND tst_inference)
+  set_tests_properties(inference PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
   add_executable(tst_engine tests/tst_engine.cpp)
   target_link_libraries(tst_engine PRIVATE ses_engine Qt6::Test)

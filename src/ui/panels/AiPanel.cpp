@@ -1,6 +1,7 @@
 #include "ui/panels/AiPanel.h"
 
 #include "inference/Catalog.h"
+#include "inference/abi/Runtime.h"
 #include "ui/theme/Icons.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -57,7 +58,8 @@ QFrame* entryCard(const ses::inference::CatalogEntry& e, QWidget* parent)
     auto* run = new QPushButton(QStringLiteral("Run"), card);
     run->setProperty("variant", QStringLiteral("primary"));
     run->setEnabled(false);
-    run->setToolTip(QStringLiteral("Inference engine is not connected yet — audio.cpp integration lands in P5. Editing and playback work without it."));
+    run->setToolTip(QStringLiteral(
+        "Model management and inference jobs are not enabled in this build yet."));
     bottom->addWidget(state);
     bottom->addStretch(1);
     bottom->addWidget(run);
@@ -93,7 +95,22 @@ AiPanel::AiPanel(core::ProjectModel* model, QWidget* parent)
     QFont tf = it->font();
     tf.setBold(true);
     it->setFont(tf);
-    auto* id = new QLabel(QStringLiteral("Audio stays on this device. AI is unavailable in this preview build."), info);
+    const ses::inference::abi::RuntimeInfo runtime =
+        ses::inference::abi::inspectRuntime();
+    QString runtimeMessage;
+    if (!runtime.linked) {
+        runtimeMessage = QStringLiteral(
+            "The audio.cpp runtime is not configured in this build. Editing and playback remain available offline.");
+    } else if (!runtime.compatible) {
+        runtimeMessage = QStringLiteral(
+            "%1 Editing and playback remain available offline.")
+            .arg(runtime.message);
+    } else {
+        runtimeMessage = QStringLiteral(
+            "%1 Model installation and inference jobs are not enabled in this build yet.")
+            .arg(runtime.message);
+    }
+    auto* id = new QLabel(runtimeMessage, info);
     id->setProperty("role", QStringLiteral("secondary"));
     id->setWordWrap(true);
     il->addWidget(it);
