@@ -1,6 +1,7 @@
 #include "ui/timeline/TrackHeaders.h"
 
 #include "core/commands/Commands.h"
+#include "ui/mixer/MixerPanel.h"
 #include "ui/theme/Icons.h"
 
 #include <QEvent>
@@ -152,7 +153,13 @@ void TrackHeaders::rebuild()
 
 void TrackHeaders::refresh()
 {
-    for (const auto& t : model_->project().tracks) {
+    // P4 slice 1 boundary surfaced (ROADMAP P4 Remaining): tracks beyond the
+    // RT mixer's fixed 32-track capacity play through the loose path (both
+    // buses, no track FX or routing). The header chip is disabled with an
+    // explanatory tooltip so the fallback is named at the control, not hidden.
+    const int cap = MixerPanel::mixerTrackCap();
+    for (int i = 0; i < model_->project().tracks.size(); ++i) {
+        const core::Track& t = model_->project().tracks[i];
         auto it = rows_.find(t.id);
         if (it == rows_.end())
             continue;
@@ -168,8 +175,18 @@ void TrackHeaders::refresh()
         r.solo->blockSignals(true);
         r.solo->setChecked(t.solo);
         r.solo->blockSignals(false);
-        const QString label = t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting;
-        r.chip->setText(label);
+        if (i >= cap) {
+            r.chip->setText(QStringLiteral("\u2013"));
+            r.chip->setEnabled(false);
+            r.chip->setToolTip(QStringLiteral(
+                "Mixer capacity reached (first %1 tracks): this track plays both buses with no track FX or A/B routing.")
+                                   .arg(cap));
+        } else {
+            const QString label = t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting;
+            r.chip->setText(label);
+            r.chip->setEnabled(true);
+            r.chip->setToolTip(QStringLiteral("A/B routing — click to cycle"));
+        }
         r.chip->setProperty("route", t.abRouting);
         r.chip->style()->unpolish(r.chip);
         r.chip->style()->polish(r.chip);

@@ -102,6 +102,7 @@ private:
     void updateThemeIcon();
     bool reopenAudioDevice();
     void setAudioStatus(const QString& text, const QString& status = {});
+    void refreshMixerCapStatus(); // persistent warning when tracks exceed the mixer cap
     QString selectedTrackId() const;
     void routeSelectedTrack(const QString& routing);
     void toggleSelectedTrackField(core::TrackField f);
@@ -142,6 +143,7 @@ private:
     QLabel* cursorLabel_ = nullptr;
     QLabel* engineBadge_ = nullptr;
     QLabel* audioStatusLabel_ = nullptr;
+    QLabel* mixerCapBadge_ = nullptr; // P4: surfaces the 32-track mixer-cap fallback
     QTimer* planReclaimTimer_ = nullptr;
 
     core::SessionController* session_ = nullptr; // owns ProjectStore + SnapshotJournal

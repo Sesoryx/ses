@@ -6,6 +6,7 @@
 // the 30 Hz window, and the widgets only display the result.
 
 #include "core/model/ProjectModel.h"
+#include "core/render/RenderPlan.h"
 
 #include <QHash>
 #include <QTimer>
@@ -58,9 +59,17 @@ class MixerPanel : public QWidget {
 public:
     explicit MixerPanel(core::ProjectModel* model, QWidget* parent = nullptr);
 
+    // The RT mixer's fixed track capacity (P4 slice 1): strips past this
+    // index run the loose path (both buses, no track FX/routing), surfaced
+    // honestly on the strip and in the status bar (ROADMAP §4.12).
+    static constexpr int mixerTrackCap() { return core::PlanMix::kMaxTracks; }
+
     LevelMeter* masterMeter() const { return masterMeter_; }
     // Per-track meter by project track index (nullptr when out of range).
     LevelMeter* trackMeter(int trackIndex) const;
+    // The A/B routing chip of the strip at a project track index (nullptr
+    // when out of range). Exposed for the honest-cap-surface tests.
+    QToolButton* routingChip(int trackIndex) const;
 
 public slots:
     void setMasterPeak(float linearPeak); // engine telemetry (30 Hz, via Transport)

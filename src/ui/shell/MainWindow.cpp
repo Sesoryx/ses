@@ -412,6 +412,20 @@ void MainWindow::buildStatusBar()
     statusBar()->addPermanentWidget(sr);
     cursorLabel_ = new QLabel(QStringLiteral("00:00:00.000"), this);
     statusBar()->addPermanentWidget(cursorLabel_);
+    // P4 slice 1 boundary surfaced (ROADMAP P4 Remaining): the RT mixer mixes
+    // the first 32 tracks through the full graph; further tracks fall back to
+    // the loose path (both buses, no track FX/routing). A persistent badge
+    // names the fallback and updates in place (one fault = one notification,
+    // §4.12); it disappears again when the count drops under the cap.
+    mixerCapBadge_ = new QLabel(this);
+    mixerCapBadge_->setObjectName(QStringLiteral("Badge"));
+    mixerCapBadge_->setProperty("status", QStringLiteral("warn"));
+    mixerCapBadge_->setToolTip(QStringLiteral(
+        "The real-time mixer processes the first 32 tracks through the full "
+        "graph (FX, A/B routing). Tracks beyond that still play through both "
+        "buses without track FX or A/B routing."));
+    mixerCapBadge_->hide();
+    statusBar()->addPermanentWidget(mixerCapBadge_);
 }
 
 // ---- actions / menus ------------------------------------------------------------------
@@ -586,6 +600,7 @@ void MainWindow::wireModel()
         refreshTitle();
         refreshTransport();
         positionEmptyState();
+        refreshMixerCapStatus();
         publishRenderPlan();
         // Sync A/B fader + mode from the model (undo, bus commands) and push
         // them to the engine as RT parameter commands (P4).
@@ -832,6 +847,20 @@ void MainWindow::setAudioStatus(const QString& text, const QString& status)
         label->style()->unpolish(label);
         label->style()->polish(label);
     }
+}
+
+void MainWindow::refreshMixerCapStatus()
+{
+    if (!mixerCapBadge_)
+        return;
+    const int overflow = model_.project().tracks.size() - MixerPanel::mixerTrackCap();
+    if (overflow <= 0) {
+        mixerCapBadge_->hide();
+        return;
+    }
+    mixerCapBadge_->setText(QStringLiteral("Mixer cap · %1 track(s) beyond 32: both buses, no track FX")
+                                .arg(overflow));
+    mixerCapBadge_->show();
 }
 
 QString MainWindow::selectedTrackId() const

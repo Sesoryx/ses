@@ -29,6 +29,9 @@
 #include <QTemporaryDir>
 #include <QUndoCommand>
 #include <QUndoStack>
+#include <QStatusBar>
+#include <QToolButton>
+#include <QLabel>
 #include <QtTest>
 
 #include <cmath>
@@ -733,6 +736,75 @@ private slots:
         QCOMPARE(model.clipCopy(clipId).fadeIn.length, int64_t(2400)); // length preserved
         model.undoStack().undo();
         QCOMPARE(model.clipCopy(clipId).fadeIn.curve, QStringLiteral("linear"));
+    }
+
+    // P4 slice-1 boundary surfaced (ROADMAP P4 "Remaining"): tracks beyond
+    // the 32-track mixer cap play through the loose path (both buses, no
+    // track FX/routing); the UI must say so at the controls and in the status
+    // bar — label plus position, never color alone (§4.12).
+    void mixerCapOverflowIsSurfaced()
+    {
+        MainWindow w;
+        w.show();
+        qApp->processEvents();
+        MixerPanel* mixer = w.findChild<MixerPanel*>();
+        QVERIFY(mixer);
+
+        // Below the cap: routing chips are enabled with the normal tooltip.
+        {
+            ses::core::Track t;
+            t.id = ses::core::newId();
+            t.name = QStringLiteral("in cap");
+            w.model().push(new ses::core::AddTrackCommand(&w.model(), t));
+        }
+        qApp->processEvents();
+        QToolButton* inCapChip = mixer->routingChip(0);
+        QVERIFY(inCapChip);
+        QVERIFY(inCapChip->isEnabled());
+        QCOMPARE(inCapChip->text(), QStringLiteral("AB"));
+
+        // Fill up to and past the cap (32 strips + 2 overflow).
+        const int cap = MixerPanel::mixerTrackCap();
+        for (int i = w.model().project().tracks.size(); i < cap + 2; ++i) {
+            ses::core::Track t;
+            t.id = ses::core::newId();
+            t.name = QStringLiteral("overflow %1").arg(i);
+            w.model().push(new ses::core::AddTrackCommand(&w.model(), t));
+        }
+        qApp->processEvents();
+
+        // Overflow chips read "–", are disabled (routing has no audible
+        // effect there), and carry the explanatory tooltip.
+        QToolButton* overflowChip = mixer->routingChip(cap + 1);
+        QVERIFY(overflowChip);
+        QVERIFY(!overflowChip->isEnabled());
+        QCOMPARE(overflowChip->text(), QStringLiteral("\u2013"));
+        QVERIFY2(overflowChip->toolTip().contains(QStringLiteral("both buses")),
+                 qPrintable(overflowChip->toolTip()));
+        // The last in-cap strip stays normal.
+        QToolButton* lastInCap = mixer->routingChip(cap - 1);
+        QVERIFY(lastInCap);
+        QVERIFY(lastInCap->isEnabled());
+        QCOMPARE(lastInCap->text(), QStringLiteral("AB"));
+
+        // The status bar names the fallback and updates in place.
+        QLabel* capBadge = nullptr;
+        for (QLabel* lbl : w.statusBar()->findChildren<QLabel*>()) {
+            if (lbl->toolTip().contains(QStringLiteral("real-time mixer processes the first 32 tracks")))
+                capBadge = lbl;
+        }
+        QVERIFY(capBadge);
+        QVERIFY(capBadge->isVisible());
+        QVERIFY2(capBadge->text().contains(QStringLiteral("2 track(s) beyond 32")),
+                 qPrintable(capBadge->text()));
+
+        // Dropping back under the cap clears the warning.
+        while (w.model().project().tracks.size() > cap) {
+            w.model().undoStack().undo();
+        }
+        qApp->processEvents();
+        QVERIFY(!capBadge->isVisible());
+        QVERIFY(mixer->routingChip(0)->isEnabled());
     }
 };
 

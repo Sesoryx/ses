@@ -340,12 +340,36 @@ void MixerPanel::refresh()
         s.solo->blockSignals(true);
         s.solo->setChecked(t.solo);
         s.solo->blockSignals(false);
-        const QString chipText = t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting;
-        if (s.chip->text() != chipText) {
+        s.chip->setProperty("route", t.abRouting);
+        s.chip->style()->unpolish(s.chip);
+        s.chip->style()->polish(s.chip);
+    }
+
+    // P4 slice 1 boundary surfaced (ROADMAP P4 Remaining): tracks beyond the
+    // RT mixer's fixed 32-track capacity still play through the loose path
+    // (both buses, no track FX or routing) instead of failing the plan. Each
+    // overflow strip names the fallback on the chip itself — label plus
+    // position, never color alone — and the routing chip is disabled because
+    // A/B routing has no audible effect there.
+    const int cap = mixerTrackCap();
+    for (int i = 0; i < model_->project().tracks.size(); ++i) {
+        const core::Track& t = model_->project().tracks[i];
+        auto it = strips_.find(t.id);
+        if (it == strips_.end())
+            continue;
+        const Strip& s = it.value();
+        const bool capped = i >= cap;
+        if (capped) {
+            s.chip->setText(QStringLiteral("\u2013"));
+            s.chip->setEnabled(false);
+            s.chip->setToolTip(QStringLiteral(
+                "Mixer capacity reached (first %1 tracks): this track plays both buses with no track FX or A/B routing.")
+                                   .arg(cap));
+        } else {
+            const QString chipText = t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting;
             s.chip->setText(chipText);
-            s.chip->setProperty("route", t.abRouting);
-            s.chip->style()->unpolish(s.chip);
-            s.chip->style()->polish(s.chip);
+            s.chip->setEnabled(true);
+            s.chip->setToolTip(QStringLiteral("A/B routing"));
         }
     }
 }
@@ -362,6 +386,14 @@ LevelMeter* MixerPanel::trackMeter(int trackIndex) const
         return nullptr;
     const auto it = strips_.find(stripOrder_[trackIndex]);
     return it != strips_.end() ? it.value().meter : nullptr;
+}
+
+QToolButton* MixerPanel::routingChip(int trackIndex) const
+{
+    if (trackIndex < 0 || trackIndex >= stripOrder_.size())
+        return nullptr;
+    const auto it = strips_.find(stripOrder_[trackIndex]);
+    return it != strips_.end() ? it.value().chip : nullptr;
 }
 
 void MixerPanel::setMasterLevels(float linearPeak, float linearRms){
