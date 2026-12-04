@@ -10,6 +10,7 @@
 #include <QContextMenuEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFileInfo>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -55,6 +56,7 @@ TimelineWidget::TimelineWidget(core::ProjectModel* model, Transport* transport, 
     verticalScrollBar()->setSingleStep(24);
 
     connect(model_, &core::ProjectModel::changed, this, [this] {
+        existsCache_.clear();
         updateScrollbars();
         viewport()->update();
     });
@@ -68,6 +70,7 @@ TimelineWidget::TimelineWidget(core::ProjectModel* model, Transport* transport, 
             selection_ = alive;
             emit selectionChanged(selection_);
         }
+        existsCache_.clear();
         updateScrollbars();
         viewport()->update();
     });
@@ -349,9 +352,10 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
     // Waveform (decoded peak-LOD blit, P1 task 5): pick the pyramid level
     // whose buckets fit one pixel column and fold the few it spans per column.
     const core::MediaItem* media = proj.mediaById(clip.mediaId);
+    const bool missing = media && !media->path.isEmpty() && !mediaFileExists(media->path);
     const double cy = r.center().y();
     const double halfH = (r.height() - 12) / 2.0;
-    if (media && media->frames > 0) {
+    if (media && !missing && media->frames > 0) {
         const std::shared_ptr<const core::AudioBuffer> buffer =
             mediaCache_ ? mediaCache_->find(media->path) : nullptr;
         // Long-file clips carry their peaks in the StreamingCache instead
@@ -390,6 +394,16 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
                 p.drawLine(QPointF(col + 0.5, cy - mx * halfH), QPointF(col + 0.5, cy - mn * halfH));
             }
         }
+    } else if (missing) {
+        // Missing media (P3): a labeled hatched placeholder, never a blank or
+        // falsely silent clip. Playback skips it until it is relinked.
+        p.save();
+        p.setClipRect(r);
+        p.setPen(QPen(alpha(th->color(QStringLiteral("warning")), 150), 1));
+        for (double hx = r.left() - r.height(); hx < r.right(); hx += 9)
+            p.drawLine(QPointF(std::max(hx, r.left()), r.bottom()),
+                       QPointF(std::min(hx + r.height(), r.right()), r.top()));
+        p.restore();
     } else {
         p.setPen(th->color(QStringLiteral("textSecondary")));
         p.drawText(r, Qt::AlignCenter, QStringLiteral("decode pending"));
@@ -463,6 +477,17 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
     const QString name = clip.name.isEmpty() ? QStringLiteral("(unnamed)") : clip.name;
     p.drawText(QRectF(x + 5, laneY + 9, w - 24, 14), Qt::AlignLeft | Qt::AlignVCenter,
                p.fontMetrics().elidedText(name, Qt::ElideRight, int(w - 24)));
+    if (missing) {
+        QFont mf = font();
+        mf.setPixelSize(9);
+        mf.setBold(true);
+        p.setFont(mf);
+        p.setPen(th->color(QStringLiteral("warning")));
+        p.drawText(QRectF(x + 5, laneY + 23, std::max(0.0, w - 10), 12),
+                   Qt::AlignLeft | Qt::AlignVCenter,
+                   p.fontMetrics().elidedText(QStringLiteral("MEDIA MISSING"), Qt::ElideRight,
+                                              int(std::max(0.0, w - 10))));
+    }
 
     // A/B routing chip (color + letter, never color alone).
     if (track.abRouting != QLatin1String("both")) {
@@ -481,6 +506,16 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
         p.setBrush(Qt::NoBrush);
         p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), 4, 4);
     }
+}
+
+bool TimelineWidget::mediaFileExists(const QString& path) const
+{
+    const auto it = existsCache_.constFind(path);
+    if (it != existsCache_.constEnd())
+        return it.value();
+    const bool exists = !path.isEmpty() && QFileInfo::exists(path);
+    existsCache_.insert(path, exists);
+    return exists;
 }
 
 // ---- hit testing ---------------------------------------------------------------------

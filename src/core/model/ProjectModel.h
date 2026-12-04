@@ -6,6 +6,7 @@
 #include "core/model/Project.h"
 
 #include <QObject>
+#include <QString>
 #include <QUndoStack>
 #include <QVariant>
 
@@ -22,7 +23,12 @@ public:
     const Project& project() const { return project_; }
     QUndoStack& undoStack() { return stack_; }
     const QUndoStack& undoStack() const { return stack_; }
-    void push(QUndoCommand* cmd) { stack_.push(cmd); }
+    void push(QUndoCommand* cmd);
+
+    // True while QUndoStack::push is running. Index changes emitted during a
+    // push are not undo/redo moves: the journal must truncate its redo branch
+    // instead of mapping the new index onto the old branch (SessionController).
+    bool pushing() const { return pushing_; }
 
     // ---- mutation API (called by commands; also emits change signals) ----
     void insertTrack(int index, const Track& t);
@@ -47,6 +53,8 @@ public:
 
     void addMedia(const MediaItem& m);
     void removeMedia(const QString& id);
+    // Relink only: content hash and identity stay, the file location changes.
+    void setMediaPath(const QString& id, const QString& path);
 
     void setAbFader(double v);
     void setAbMode(const QString& mode);
@@ -71,6 +79,10 @@ public:
     bool automationPoint(const QString& trackId, const QString& laneId, int64_t at,
                          AutomationPoint* out) const;
 
+    // Wholesale replacement used by RestoreSnapshotCommand; always emitted as
+    // a structural change so every view rebuilds from scratch.
+    void setProjectState(const Project& p);
+
     void setProjectName(const QString& name);
     void addMarker(const Marker& m);
     void removeMarker(const QString& id);
@@ -87,10 +99,14 @@ signals:
     void changed();          // any committed mutation (incl. undo/redo)
     void structureChanged(); // tracks/clips added or removed
     void dirtyChanged(bool dirty);
+    // New command only (not undo/redo): the session controller journals it.
+    void commandPushed(quint64 serial, const QString& text);
 
 private:
     Project project_;
     QUndoStack stack_;
+    quint64 pushSerial_ = 0;
+    bool pushing_ = false;
 };
 
 } // namespace ses::core

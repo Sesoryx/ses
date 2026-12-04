@@ -7,6 +7,7 @@
 
 #include "core/render/RenderPlanBuilder.h"
 
+#include <QFileInfo>
 #include <QSet>
 
 #include <algorithm>
@@ -65,6 +66,13 @@ RenderPlan RenderPlanBuilder::build(const Project& project)
 
             const MediaItem* media = project.mediaById(clip.mediaId);
             if (!media)
+                continue;
+            // Unresolved media is skipped, not silently played from a stale
+            // cache entry. Relative test paths get the benefit of the doubt
+            // because they are only meaningful against a bundle root.
+            const QFileInfo mediaInfo(media->path);
+            if (media->path.isEmpty()
+                || (mediaInfo.isAbsolute() && !mediaInfo.exists()))
                 continue;
             std::shared_ptr<const AudioBuffer> buffer;
             if (cache_)

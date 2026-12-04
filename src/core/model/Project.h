@@ -192,6 +192,11 @@ struct Project {
 
     QJsonObject toJson() const;
     static Project fromJson(const QJsonObject& o);
+
+    // Canonical on-disk form: compact UTF-8. QJsonObject keeps its keys sorted,
+    // so two equal projects always serialize to the same bytes — required for
+    // content-addressed journal objects and deduplication (DESIGN §6.2).
+    QByteArray toCanonicalJson() const;
 };
 
 } // namespace ses::core

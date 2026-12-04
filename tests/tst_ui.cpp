@@ -450,6 +450,43 @@ private slots:
                  qPrintable(QStringLiteral("waveform changed only %1 pixels").arg(changed)));
     }
 
+    // P3: a media file that disappeared renders a labeled, hatched placeholder
+    // instead of an indistinguishable blank clip.
+    void missingMediaRendersPlaceholder()
+    {
+        MainWindow w;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/gone.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 1.0));
+        w.importFiles({ wav });
+        w.decodePool().waitForDone();
+
+        TimelineWidget* tl = w.timeline();
+        const auto warningPixels = [&](const QImage& img) {
+            const QColor warning = ThemeManager::instance()->color(QStringLiteral("warning"));
+            int hits = 0;
+            for (int y = 0; y < img.height(); ++y)
+                for (int x = 0; x < img.width(); ++x) {
+                    const QColor c = img.pixelColor(x, y);
+                    if (std::abs(c.red() - warning.red()) <= 12
+                        && std::abs(c.green() - warning.green()) <= 12
+                        && std::abs(c.blue() - warning.blue()) <= 12)
+                        ++hits;
+                }
+            return hits;
+        };
+
+        const int before = warningPixels(tl->grab().toImage());
+        QVERIFY(QFile::rename(wav, wav + QStringLiteral(".away")));
+        // Any committed model change invalidates the timeline existence cache.
+        w.model().setProjectName(QStringLiteral("Relink test"));
+        qApp->processEvents();
+        const int after = warningPixels(tl->grab().toImage());
+        QVERIFY2(after > before + 20,
+                 qPrintable(QStringLiteral("warning pixels before=%1 after=%2").arg(before).arg(after)));
+    }
+
     // P2 task 3: every timeline gesture commits through the command catalog.
     void slipGesturePushesSlipCommand()
     {

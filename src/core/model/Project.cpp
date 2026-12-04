@@ -1,6 +1,7 @@
 #include "core/model/Project.h"
 
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QUuid>
 
 namespace ses::core {
@@ -487,6 +488,11 @@ Project Project::fromJson(const QJsonObject& o)
                               "createdAt", "modifiedAt", "tempo", "timeSignature", "mediaPool",
                               "tracks", "markers", "ab", "master", "view" });
     return p;
+}
+
+QByteArray Project::toCanonicalJson() const
+{
+    return QJsonDocument(toJson()).toJson(QJsonDocument::Compact);
 }
 
 } // namespace ses::core

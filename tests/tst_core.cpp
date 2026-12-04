@@ -1332,6 +1332,26 @@ private slots:
         QCOMPARE(wrongRate.clips.size(), 0);
     }
 
+    void renderPlanBuilderSkipsMissingMediaFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("gone.wav"));
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("RIFF", 4);
+        }
+        const QVector<float> values{ 0.5f, 0.5f };
+        MediaCache cache;
+        cache.insert(path, makeArena(values));
+
+        const Project p = planProject(2, path);
+        QCOMPARE(RenderPlanBuilder(&cache).build(p).clips.size(), 1);
+        QVERIFY(QFile::remove(path));
+        QCOMPARE(RenderPlanBuilder(&cache).build(p).clips.size(), 0);
+    }
+
     void streamingRingWritesReadsAndWraps()
     {
         StreamingRing ring(8); // 8 frames: wrap is exercised in 16 frames

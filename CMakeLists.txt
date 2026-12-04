@@ -30,6 +30,15 @@ if(SES_ENABLE_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
+# ---- third-party runtime deps used by core/engine. libsndfile: decode -------
+# complement (OGG length+seek, export control; ROADMAP §4). soxr: high-quality
+# SRC — master output + import (ROADMAP §3). libzstd: journal snapshot objects
+# (DESIGN §6.2). LGPL/Apache-2.0+BSD → dynamic link via pkg-config.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
+pkg_check_modules(SOXR REQUIRED IMPORTED_TARGET soxr)
+pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+
 # ---- core: pure data + logic. Qt6::Core + the QtWidgets undo framework
 # (QUndoStack/QUndoCommand live in Widgets upstream; core contains no GUI code).
 add_library(ses_core STATIC
@@ -39,13 +48,18 @@ add_library(ses_core STATIC
   src/core/render/FadeCurve.cpp
   src/core/render/RenderPlanBuilder.cpp
   src/core/persistence/Settings.cpp
+  src/core/persistence/AtomicFile.cpp
+  src/core/persistence/ProjectValidation.cpp
+  src/core/persistence/SnapshotJournal.cpp
+  src/core/persistence/ProjectStore.cpp
+  src/core/persistence/SessionController.cpp
   src/core/media/MediaProbe.cpp
   src/core/media/AudioBuffer.cpp
   src/core/media/MediaCache.cpp
   src/core/media/StreamingCache.cpp
 )
 target_include_directories(ses_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(ses_core PUBLIC Qt6::Core Qt6::Widgets)
+target_link_libraries(ses_core PUBLIC Qt6::Core Qt6::Widgets PkgConfig::ZSTD)
 
 # ---- miniaudio: single header, single implementation TU (ROADMAP §2.2) -------
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/miniaudio.h")
@@ -57,13 +71,6 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/miniaudio.h")
 endif()
 add_library(miniaudio INTERFACE)
 target_include_directories(miniaudio INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio)
-
-# ---- libsndfile: decode complement (OGG length+seek, export control; -------
-# ROADMAP §4). soxr: high-quality SRC — master output + import (ROADMAP §3).
-# LGPL both → dynamic link via pkg-config.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
-pkg_check_modules(SOXR REQUIRED IMPORTED_TARGET soxr)
 
 # ---- engine: RT audio facade (NO Qt on the RT path). Real device + decode ---
 # pool live here (engine ──► core for the MediaCache/Arena types, DESIGN §3).
@@ -123,6 +130,11 @@ if(SES_BUILD_TESTS)
   target_link_libraries(tst_core PRIVATE ses_core Qt6::Test)
   add_test(NAME core COMMAND tst_core)
   set_tests_properties(core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  add_executable(tst_persistence tests/tst_persistence.cpp)
+  target_link_libraries(tst_persistence PRIVATE ses_core Qt6::Test)
+  add_test(NAME persistence COMMAND tst_persistence)
+  set_tests_properties(persistence PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
   add_executable(tst_engine tests/tst_engine.cpp)
   target_link_libraries(tst_engine PRIVATE ses_engine Qt6::Test)

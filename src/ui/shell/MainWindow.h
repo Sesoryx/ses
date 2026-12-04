@@ -15,12 +15,17 @@
 
 #include <QMainWindow>
 
+class QFrame;
 class QLabel;
 class QToolButton;
 class QSplitter;
 class QTabWidget;
 class QAction;
 class QActionGroup;
+
+namespace ses::core {
+class SessionController;
+}
 
 namespace ses::ui {
 
@@ -33,6 +38,7 @@ class MixerPanel;
 class HistoryPanel;
 class AiPanel;
 class ModelManagerPanel;
+
 class EmptyState;
 class Toast;
 class CoachMarks;
@@ -41,6 +47,7 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
 
     core::ProjectModel& model() { return model_; }
     core::MediaCache& mediaCache() { return mediaCache_; }
@@ -78,6 +85,17 @@ private:
     void buildActions();
     void buildMenus();
     void wireModel();
+
+    // P3: bundle persistence (open / save / save-as) and crash recovery.
+    void openProjectBundle();
+    void saveProject();
+    void saveProjectAs();
+    void attachSession(core::SessionController* session);
+    void setEditingLocked(bool locked);
+    void handleRecoveryOffer();
+    void relinkMissingMedia();
+    void retryAutosave();
+    bool confirmSaveBeforeClose();
     void refreshTransport();
     void refreshTitle();
     void positionEmptyState();
@@ -125,8 +143,15 @@ private:
     QLabel* audioStatusLabel_ = nullptr;
     QTimer* planReclaimTimer_ = nullptr;
 
+    core::SessionController* session_ = nullptr; // owns ProjectStore + SnapshotJournal
+    QFrame* recoveryBar_ = nullptr;
+    QLabel* recoveryLabel_ = nullptr;
+    bool editingLocked_ = false;
+
     QAction* undoAct_ = nullptr;
     QAction* redoAct_ = nullptr;
+    QAction* relinkAct_ = nullptr;
+    QAction* retryAutosaveAct_ = nullptr;
     QAction* deleteAct_ = nullptr;
     QActionGroup* toolGroup_ = nullptr;
 };

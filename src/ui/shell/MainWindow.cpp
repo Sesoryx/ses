@@ -2,6 +2,7 @@
 
 #include "core/commands/Commands.h"
 #include "core/media/MediaProbe.h"
+#include "core/persistence/SessionController.h"
 #include "core/render/RenderPlanBuilder.h"
 #include "ui/mixer/AbFader.h"
 #include "ui/mixer/MixerPanel.h"
@@ -24,6 +25,8 @@
 #include <QAbstractSpinBox>
 #include <QCloseEvent>
 #include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -51,6 +54,8 @@
 #include <algorithm>
 
 namespace ses::ui {
+
+using core::SessionController;
 
 namespace {
 
@@ -104,6 +109,51 @@ MainWindow::MainWindow(QWidget* parent)
     setCentralWidget(central);
 
     buildTransportBar(central);
+
+    // P3: persistent crash-recovery banner. Hidden unless load() found evidence
+    // that the previous session ended without a clean shutdown.
+    recoveryBar_ = new QFrame(central);
+    recoveryBar_->setObjectName(QStringLiteral("RecoveryBar"));
+    auto* rh = new QHBoxLayout(recoveryBar_);
+    rh->setContentsMargins(10, 4, 10, 4);
+    rh->setSpacing(8);
+    recoveryLabel_ = new QLabel(recoveryBar_);
+    recoveryLabel_->setProperty("role", QStringLiteral("secondary"));
+    recoveryLabel_->setWordWrap(true);
+    auto* restoreBtn = new QToolButton(recoveryBar_);
+    restoreBtn->setText(QStringLiteral("Restore"));
+    restoreBtn->setFocusPolicy(Qt::ClickFocus);
+    auto* dismissBtn = new QToolButton(recoveryBar_);
+    dismissBtn->setText(QStringLiteral("Dismiss"));
+    dismissBtn->setFocusPolicy(Qt::ClickFocus);
+    connect(restoreBtn, &QToolButton::clicked, this, [this] {
+        if (!session_ || editingLocked_)
+            return;
+        const core::RecoveryInfo info = session_->recovery();
+        if (!info.autosaves.isEmpty()) {
+            const core::LoadResult recovered = session_->loadAutosave(info.autosaves.first().path);
+            if (recovered.status != core::PersistStatus::Ok) {
+                toast_->show(recovered.error, true);
+                return;
+            }
+            model_.push(new core::RestoreSnapshotCommand(&model_, model_.project(), recovered.project,
+                                                         QStringLiteral("Restore autosave")));
+        } else if (session_->journal().count() > 0) {
+            session_->restoreEntry(session_->journal().count() - 1);
+        } else {
+            recoveryBar_->hide();
+            return;
+        }
+        recoveryBar_->hide();
+        toast_->show(QStringLiteral("Recovered the newest snapshot — Ctrl+Z to step back."));
+    });
+    connect(dismissBtn, &QToolButton::clicked, this, [this] { recoveryBar_->hide(); });
+    rh->addWidget(recoveryLabel_, 1);
+    rh->addWidget(restoreBtn);
+    rh->addWidget(dismissBtn);
+    recoveryBar_->hide();
+    vl->addWidget(recoveryBar_);
+
     coach_ = new CoachMarks(&settings_, central);
     vl->addWidget(coach_);
     buildEditor(central);
@@ -325,6 +375,12 @@ void MainWindow::buildDock()
     dock_ = new QTabWidget(mainSplit_);
     ai_ = new AiPanel(&model_, dock_);
     history_ = new HistoryPanel(&model_, dock_);
+    connect(history_, &HistoryPanel::restoreRequested, this, [this](int journalEntryIndex) {
+        if (!session_)
+            return;
+        if (session_->restoreEntry(journalEntryIndex) < 0)
+            toast_->show(QStringLiteral("That snapshot could not be restored (corrupt or missing object)."), true);
+    });
     models_ = new ModelManagerPanel(dock_);
     dock_->addTab(ai_, sesIcon(QStringLiteral("sparkles")), QStringLiteral("AI"));
     dock_->addTab(history_, sesIcon(QStringLiteral("history")), QStringLiteral("History"));
@@ -376,12 +432,18 @@ void MainWindow::buildActions()
         if (!paths.isEmpty())
             importFiles(paths);
     });
-    auto* openAct = make(QStringLiteral("Open project…"), QKeySequence(Qt::CTRL | Qt::Key_O), [] {});
-    openAct->setEnabled(false);
-    openAct->setToolTip(QStringLiteral("Project bundles (.ego) arrive with persistence (P3)"));
-    auto* saveAct = make(QStringLiteral("Save"), QKeySequence(Qt::CTRL | Qt::Key_S), [] {});
-    saveAct->setEnabled(false);
-    saveAct->setToolTip(QStringLiteral("Project persistence arrives in P3"));
+    auto* openAct = make(QStringLiteral("Open project…"), QKeySequence(Qt::CTRL | Qt::Key_O), [this] { openProjectBundle(); });
+    openAct->setToolTip(QStringLiteral("Open a .ego project bundle (atomic project.json + content-addressed journal)"));
+    auto* saveAct = make(QStringLiteral("Save"), QKeySequence(Qt::CTRL | Qt::Key_S), [this] { saveProject(); });
+    saveAct->setToolTip(QStringLiteral("Write project.json atomically (temp → fsync → rename)"));
+    auto* saveAsAct = make(QStringLiteral("Save project as…"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S),
+                           [this] { saveProjectAs(); });
+    saveAsAct->setToolTip(QStringLiteral("Copy this session into a new project bundle"));
+    relinkAct_ = make(QStringLiteral("Relink missing media…"), QKeySequence(), [this] { relinkMissingMedia(); });
+    relinkAct_->setToolTip(QStringLiteral("Find a missing file again — the pick must match its stored sha256"));
+    retryAutosaveAct_ = make(QStringLiteral("Retry autosave"), QKeySequence(), [this] { retryAutosave(); });
+    retryAutosaveAct_->setEnabled(false);
+    retryAutosaveAct_->setToolTip(QStringLiteral("Clear the autosave suspension after an I/O failure"));
     auto* exportAct = make(QStringLiteral("Export…"), QKeySequence(Qt::CTRL | Qt::Key_E), [] {});
     exportAct->setEnabled(false);
     exportAct->setToolTip(QStringLiteral("Offline bounce arrives in P4"));
@@ -475,6 +537,7 @@ void MainWindow::buildMenus()
     add(file, find(QStringLiteral("Import audio…")));
     add(file, find(QStringLiteral("Open project…")));
     add(file, find(QStringLiteral("Save")));
+    add(file, find(QStringLiteral("Save project as…")));
     add(file, find(QStringLiteral("Export…")));
     file->addSeparator();
     add(file, find(QStringLiteral("Quit")));
@@ -666,6 +729,15 @@ void MainWindow::wireModel()
     });
 
     connect(ThemeManager::instance(), &ThemeManager::themeChanged, this, [this] { updateThemeIcon(); });
+
+    // P3: a session that lost the project lock opens read-only. Revert any
+    // command that slips through the UI so the on-disk project cannot diverge.
+    connect(&model_, &core::ProjectModel::commandPushed, this, [this](quint64, const QString&) {
+        if (!editingLocked_)
+            return;
+        toast_->show(QStringLiteral("Read-only: another session holds this project. The edit was reverted."), true);
+        model_.undoStack().undo();
+    });
 }
 
 // ---- helpers ---------------------------------------------------------------------------
@@ -846,6 +918,10 @@ void MainWindow::publishRenderPlan()
 
 void MainWindow::importFiles(const QStringList& paths)
 {
+    if (editingLocked_) {
+        toast_->show(QStringLiteral("Read-only: another session holds this project lock."), true);
+        return;
+    }
     const bool firstImport = model_.project().clipCount() == 0;
     int imported = 0;
     for (const auto& path : paths) {
@@ -878,6 +954,22 @@ void MainWindow::importFiles(const QStringList& paths)
         m.channels = channels;
         m.frames = frames;
         m.contentHash = sha256File(path);
+
+        // Copy-on-import by default (DESIGN §11.1): once a bundle is open the
+        // bytes are hashed while copied into media/<sha256>.<ext> and published
+        // atomically, so relink-by-hash is a directory scan. Without a bundle
+        // the item keeps its external path + content hash (reference mode).
+        if (session_ && session_->isOpen() && !session_->isReadOnly()) {
+            const core::MediaImport imported = session_->store().copyMedia(path);
+            if (!imported.ok) {
+                toast_->show(QStringLiteral("%1: %2").arg(fi.fileName(), imported.error), true);
+                continue;
+            }
+            // Keep the model path absolute (caches key on real files); the
+            // store relativizes it against the bundle root on save.
+            m.path = session_->store().resolveMediaPath(imported.storedPath);
+            m.contentHash = imported.contentHash;
+        }
 
         core::Clip c;
         c.id = core::newId();
@@ -923,6 +1015,237 @@ void MainWindow::applyThemeMode(const QString& mode)
     ThemeManager::instance()->setMode(ThemeManager::modeFromString(mode));
 }
 
+// ---- persistence (P3) ------------------------------------------------------------------
+
+MainWindow::~MainWindow()
+{
+    if (history_)
+        history_->setJournal(nullptr);
+    if (session_) {
+        session_->close();
+        delete session_;
+        session_ = nullptr;
+    }
+}
+
+void MainWindow::openProjectBundle()
+{
+    if (!confirmSaveBeforeClose())
+        return;
+
+    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Open ses project bundle"),
+                                                          QString(), QFileDialog::ShowDirsOnly);
+    if (dir.isEmpty())
+        return;
+
+    // Release the old bundle lock before touching the chosen one: reopening the
+    // same bundle must not contend with ourselves.
+    if (session_) {
+        session_->close();
+        delete session_;
+        session_ = nullptr;
+    }
+    setEditingLocked(false);
+
+    auto* session = new SessionController(dir, &model_, this);
+    const core::LoadResult result = session->load();
+    if (result.status != core::PersistStatus::Ok) {
+        toast_->show(QStringLiteral("%1: %2").arg(QDir(dir).dirName(), result.error), true);
+        delete session;
+        return;
+    }
+
+    attachSession(session);
+    handleRecoveryOffer();
+    if (!result.missingMedia.isEmpty())
+        toast_->show(QStringLiteral("%1 media file(s) are missing — unresolved clips are hatched and silent until relinked.")
+                         .arg(result.missingMedia.size()),
+                     true);
+    timeline_->zoomToFit();
+}
+
+void MainWindow::saveProject()
+{
+    if (session_ == nullptr || !session_->isOpen()) {
+        saveProjectAs();
+        return;
+    }
+    QString error;
+    if (session_->save(&error) != core::PersistStatus::Ok)
+        toast_->show(error, true);
+}
+
+void MainWindow::saveProjectAs()
+{
+    const QString suggested = model_.project().name + QStringLiteral(".ego");
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Save project as"), suggested,
+                                                QStringLiteral("ses project (*.ego)"));
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QStringLiteral(".ego"), Qt::CaseInsensitive))
+        path += QStringLiteral(".ego");
+    if (QFileInfo(path).isDir()) {
+        toast_->show(QStringLiteral("%1 is a directory").arg(path), true);
+        return;
+    }
+
+    const core::Project copy = model_.project();
+    if (session_) {
+        session_->close();
+        delete session_;
+        session_ = nullptr;
+    }
+    auto* session = new SessionController(path, &model_, this);
+    QString error;
+    if (session->createFrom(copy, &error) != core::PersistStatus::Ok) {
+        toast_->show(error, true);
+        delete session;
+        return;
+    }
+    attachSession(session);
+    handleRecoveryOffer();
+}
+
+void MainWindow::attachSession(SessionController* session)
+{
+    session_ = session;
+    connect(session, &SessionController::saved, this, [this](const QString& path) {
+        toast_->show(QStringLiteral("Saved %1 — atomic write complete").arg(QFileInfo(path).fileName()));
+    });
+    connect(session, &SessionController::saveFailed, this,
+            [this](const QString& reason) { toast_->show(reason, true); });
+    connect(session, &SessionController::journalFailed, this,
+            [this](const QString& reason) { toast_->show(reason, true); });
+    connect(session, &SessionController::autosaveSuspended, this, [this](const QString& reason) {
+        if (retryAutosaveAct_)
+            retryAutosaveAct_->setEnabled(true);
+        toast_->show(QStringLiteral("Autosave paused: %1 — File > Retry autosave resumes it.").arg(reason),
+                     true);
+    });
+    connect(session, &SessionController::autosaveWritten, this, [this](const QString&) {
+        if (retryAutosaveAct_)
+            retryAutosaveAct_->setEnabled(false);
+    });
+    if (retryAutosaveAct_)
+        retryAutosaveAct_->setEnabled(session->isAutosaveSuspended());
+    connect(session, &SessionController::readOnlyChanged, this, &MainWindow::setEditingLocked);
+
+    history_->setJournal(&session->journal());
+    setEditingLocked(session->isReadOnly());
+    if (session->isReadOnly() && !session->store().projectFile().isEmpty())
+        toast_->show(QStringLiteral("Opened read-only: another session holds this project lock."), true);
+    refreshTitle();
+    publishRenderPlan();
+}
+
+void MainWindow::setEditingLocked(bool locked)
+{
+    if (editingLocked_ == locked)
+        return;
+    editingLocked_ = locked;
+    if (relinkAct_)
+        relinkAct_->setEnabled(!locked);
+    refreshTitle();
+    if (locked)
+        statusBar()->showMessage(QStringLiteral("Read-only — another session holds this project lock."), 8000);
+}
+
+void MainWindow::handleRecoveryOffer()
+{
+    if (session_ == nullptr) {
+        if (recoveryBar_)
+            recoveryBar_->hide();
+        return;
+    }
+    const core::RecoveryInfo info = session_->recovery();
+    if (!info.crashDetected || editingLocked_) {
+        if (recoveryBar_)
+            recoveryBar_->hide();
+        return;
+    }
+    QString text = QStringLiteral("The previous session ended unexpectedly.");
+    if (!info.autosaves.isEmpty()) {
+        const qint64 ts = info.autosaves.first().timestamp;
+        text += QStringLiteral(" The newest autosave is from %1.")
+                    .arg(QDateTime::fromMSecsSinceEpoch(ts).toString(QStringLiteral("HH:mm:ss")));
+    } else {
+        text += QStringLiteral(" A newer journal snapshot is available.");
+    }
+    recoveryLabel_->setText(text);
+    recoveryBar_->show();
+}
+
+void MainWindow::relinkMissingMedia()
+{
+    if (session_ == nullptr || !session_->isOpen()) {
+        toast_->show(QStringLiteral("Open a project bundle before relinking media."), true);
+        return;
+    }
+    if (editingLocked_ || session_->isReadOnly()) {
+        toast_->show(QStringLiteral("This bundle is read-only — release the lock before relinking."), true);
+        return;
+    }
+    const QStringList missing = session_->store().missingMedia(model_.project());
+    if (missing.isEmpty()) {
+        toast_->show(QStringLiteral("No media is missing."));
+        return;
+    }
+    const QString first = missing.first();
+    const QString start = QFileInfo(session_->store().resolveMediaPath(first)).absolutePath();
+    const QString file = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Relink %1").arg(QFileInfo(first).fileName()), start,
+        QStringLiteral("Audio (*.wav *.flac *.mp3 *.ogg *.oga *.aif *.aiff);;All files (*)"));
+    if (file.isEmpty())
+        return;
+
+    const core::MediaImport ref = session_->store().referenceMedia(file);
+    if (!ref.ok) {
+        toast_->show(ref.error, true);
+        return;
+    }
+    QStringList ids;
+    for (const auto& media : model_.project().mediaPool) {
+        if (media.contentHash == ref.contentHash && missing.contains(media.path))
+            ids.append(media.id);
+    }
+    if (ids.isEmpty()) {
+        toast_->show(QStringLiteral("That file does not match any missing media by sha256 — nothing was relinked."), true);
+        return;
+    }
+    auto* macro = new QUndoCommand(QStringLiteral("Relink media"));
+    for (const QString& id : ids)
+        new core::RelinkMediaCommand(&model_, id, ref.storedPath, QString(), macro);
+    model_.push(macro);
+    toast_->show(QStringLiteral("Relinked %1 file(s) by content hash.").arg(ids.size()));
+}
+
+void MainWindow::retryAutosave()
+{
+    if (session_ == nullptr || !session_->isOpen())
+        return;
+    session_->retryAutosave();
+    if (retryAutosaveAct_)
+        retryAutosaveAct_->setEnabled(session_->isAutosaveSuspended());
+    if (!session_->isAutosaveSuspended())
+        toast_->show(QStringLiteral("Autosave resumed."));
+}
+
+bool MainWindow::confirmSaveBeforeClose()
+{
+    if (model_.undoStack().isClean())
+        return true;
+    const auto choice = QMessageBox::warning(
+        this, QStringLiteral("Unsaved changes"),
+        QStringLiteral("Save changes to \"%1\" before closing?").arg(model_.project().name),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Discard)
+        return true;
+    saveProject();
+    return model_.undoStack().isClean();
+}
+
 // ---- events ---------------------------------------------------------------------------
 
 bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
@@ -961,6 +1284,12 @@ void MainWindow::dropEvent(QDropEvent* ev)
 
 void MainWindow::closeEvent(QCloseEvent* ev)
 {
+    if (!confirmSaveBeforeClose()) {
+        ev->ignore();
+        return;
+    }
+    if (session_)
+        session_->close(); // flush journal + write the clean-shutdown marker
     recovery_->cancel();
     streamingPool_.waitForDone();
     engine_.close();

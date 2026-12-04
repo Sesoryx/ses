@@ -107,6 +107,7 @@ private:
     void drawRuler(QPainter& p);
     void drawClip(QPainter& p, const core::Track& track, const core::Clip& clip, int laneY);
     void drawAutomation(QPainter& p);
+    bool mediaFileExists(const QString& path) const;
     Hit hitTest(const QPoint& pos) const;
     int trackAtY(int y) const;
     double niceStepSec() const;
@@ -144,6 +145,9 @@ private:
     Drag hoverKind_ = Drag::None;
     core::MediaCache* mediaCache_ = nullptr; // decoded peak LODs (not owned)
     core::StreamingCache* streamingCache_ = nullptr; // long-file peaks (not owned)
+    // Existence cache for missing-media placeholders, cleared on every model
+    // change so a relink or an external copy shows up on the next repaint.
+    mutable QHash<QString, bool> existsCache_;
 
     // Automation gesture (P2 task 3): one pending add or one point drag, all
     // through the command catalog (Add/Move/RemoveAutomationPoint*).

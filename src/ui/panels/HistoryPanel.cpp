@@ -1,9 +1,12 @@
 #include "ui/panels/HistoryPanel.h"
 
+#include "core/persistence/SnapshotJournal.h"
 #include "ui/theme/Icons.h"
 
+#include <QDateTime>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QToolButton>
 #include <QUndoView>
@@ -51,10 +54,27 @@ HistoryPanel::HistoryPanel(core::ProjectModel* model, QWidget* parent)
     view->setAlternatingRowColors(true);
     vl->addWidget(view, 1);
 
-    auto* note = new QLabel(QStringLiteral("Click an entry to step back. Snapshot journal + time-travel arrive with persistence (P3)."), this);
-    note->setProperty("role", QStringLiteral("secondary"));
-    note->setWordWrap(true);
-    vl->addWidget(note);
+    auto* snapTitle = new QLabel(QStringLiteral("Snapshots"), this);
+    snapTitle->setProperty("role", QStringLiteral("title"));
+    vl->addWidget(snapTitle);
+
+    snapshots_ = new QListWidget(this);
+    snapshots_->setAlternatingRowColors(true);
+    snapshots_->setMaximumHeight(170);
+    snapshots_->setToolTip(QStringLiteral("Content-addressed journal. Double-click a snapshot to restore it as one undoable step."));
+    connect(snapshots_, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
+        if (item == nullptr || journal_ == nullptr)
+            return;
+        const int index = item->data(Qt::UserRole).toInt();
+        if (index >= 0)
+            emit restoreRequested(index);
+    });
+    vl->addWidget(snapshots_);
+
+    note_ = new QLabel(QStringLiteral("Open a project bundle to collect snapshots. Restoring is undoable."), this);
+    note_->setProperty("role", QStringLiteral("secondary"));
+    note_->setWordWrap(true);
+    vl->addWidget(note_);
 
     const auto refresh = [undo, redo, model] {
         undo->setEnabled(model->undoStack().canUndo());
@@ -62,6 +82,49 @@ HistoryPanel::HistoryPanel(core::ProjectModel* model, QWidget* parent)
     };
     connect(&model->undoStack(), &QUndoStack::indexChanged, this, refresh);
     refresh();
+    rebuildSnapshots();
+}
+
+void HistoryPanel::setJournal(core::SnapshotJournal* journal)
+{
+    if (journal_ == journal) {
+        rebuildSnapshots();
+        return;
+    }
+    if (journal_ != nullptr) {
+        disconnect(journal_, nullptr, this, nullptr);
+    }
+    journal_ = journal;
+    if (journal_ != nullptr) {
+        connect(journal_, &core::SnapshotJournal::appended, this, [this] { rebuildSnapshots(); });
+        connect(journal_, &core::SnapshotJournal::cursorChanged, this, [this] { rebuildSnapshots(); });
+        connect(journal_, &core::SnapshotJournal::failed, this,
+                [this](const QString& reason) { note_->setText(reason); });
+    }
+    rebuildSnapshots();
+}
+
+void HistoryPanel::rebuildSnapshots()
+{
+    if (snapshots_ == nullptr)
+        return;
+    snapshots_->clear();
+    if (journal_ == nullptr || journal_->count() == 0) {
+        note_->setText(QStringLiteral("No snapshots yet — every committed edit lands here once a bundle is open."));
+        return;
+    }
+
+    const auto& entries = journal_->entries();
+    for (int i = int(entries.size()) - 1; i >= 0; --i) {
+        const core::JournalEntry& e = entries[i];
+        const QString when = QDateTime::fromMSecsSinceEpoch(e.timestamp).toString(QStringLiteral("HH:mm:ss"));
+        const QString cursorMark = (i == journal_->cursor()) ? QStringLiteral("▶ ") : QStringLiteral("   ");
+        const QString size = e.rawSize > 0 ? QStringLiteral("%1 KiB").arg(e.rawSize / 1024) : QStringLiteral("? KiB");
+        auto* item = new QListWidgetItem(QStringLiteral("%1%2  %3  ·  %4").arg(cursorMark, when, e.label, size), snapshots_);
+        item->setData(Qt::UserRole, i);
+        item->setToolTip(e.hash);
+    }
+    note_->setText(QStringLiteral("Double-click a snapshot to restore it — the jump is one undo step and history is kept."));
 }
 
 } // namespace ses::ui

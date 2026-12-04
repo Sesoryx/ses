@@ -43,6 +43,16 @@ ProjectModel::ProjectModel(QObject* parent)
     });
 }
 
+void ProjectModel::push(QUndoCommand* cmd)
+{
+    ++pushSerial_;
+    const QString text = cmd->text();
+    pushing_ = true;
+    stack_.push(cmd);
+    pushing_ = false;
+    emit commandPushed(pushSerial_, text);
+}
+
 void ProjectModel::insertTrack(int index, const Track& t)
 {
     index = std::clamp(index, 0, int(project_.tracks.size()));
@@ -216,6 +226,17 @@ void ProjectModel::removeMedia(const QString& id)
         }
 }
 
+void ProjectModel::setMediaPath(const QString& id, const QString& path)
+{
+    for (auto& media : project_.mediaPool) {
+        if (media.id != id || media.path == path)
+            continue;
+        media.path = path;
+        emit changed();
+        return;
+    }
+}
+
 void ProjectModel::setAbFader(double v)
 {
     project_.ab.fader = std::clamp(v, 0.0, 1.0);
@@ -364,6 +385,13 @@ bool ProjectModel::automationPoint(const QString& trackId, const QString& laneId
     if (out)
         *out = *it;
     return true;
+}
+
+void ProjectModel::setProjectState(const Project& p)
+{
+    project_ = p;
+    emit structureChanged();
+    emit changed();
 }
 
 void ProjectModel::setProjectName(const QString& name)

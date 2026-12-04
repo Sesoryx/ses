@@ -423,4 +423,33 @@ private:
     Marker marker_;
 };
 
+// Relink a missing media item to a file that already passed the content-hash
+// check. One undoable step; the MediaItem keeps its identity and hash.
+class RelinkMediaCommand : public QUndoCommand {
+public:
+    RelinkMediaCommand(ProjectModel* m, QString mediaId, QString newPath, QString label = {},
+                       QUndoCommand* parent = nullptr);
+    void redo() override;
+    void undo() override;
+
+private:
+    ProjectModel* m_;
+    QString id_, before_, after_;
+};
+
+// Jump to a journal snapshot. A macro command in spirit: one undo step restores
+// the whole project exactly, including fields no other command covers. Pushing
+// it appends a new journal entry (a restore is itself an edit, not a cursor
+// move), so the redo branch after the jump is truncated like any other edit.
+class RestoreSnapshotCommand : public QUndoCommand {
+public:
+    RestoreSnapshotCommand(ProjectModel* m, Project before, Project after, QString label);
+    void redo() override;
+    void undo() override;
+
+private:
+    ProjectModel* m_;
+    Project before_, after_;
+};
+
 } // namespace ses::core

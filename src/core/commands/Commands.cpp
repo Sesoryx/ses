@@ -796,6 +796,45 @@ void SetProjectNameCommand::undo()
     m_->setProjectName(before_);
 }
 
+RelinkMediaCommand::RelinkMediaCommand(ProjectModel* m, QString mediaId, QString newPath,
+                                       QString label, QUndoCommand* parent)
+    : QUndoCommand(parent), m_(m), id_(std::move(mediaId)), after_(std::move(newPath))
+{
+    for (const auto& media : m_->project().mediaPool)
+        if (media.id == id_) {
+            before_ = media.path;
+            break;
+        }
+    setText(label.isEmpty() ? QObject::tr("Relink media") : std::move(label));
+}
+
+void RelinkMediaCommand::redo()
+{
+    m_->setMediaPath(id_, after_);
+}
+
+void RelinkMediaCommand::undo()
+{
+    m_->setMediaPath(id_, before_);
+}
+
+RestoreSnapshotCommand::RestoreSnapshotCommand(ProjectModel* m, Project before, Project after,
+                                               QString label)
+    : m_(m), before_(std::move(before)), after_(std::move(after))
+{
+    setText(label.isEmpty() ? QObject::tr("Restore snapshot") : label);
+}
+
+void RestoreSnapshotCommand::redo()
+{
+    m_->setProjectState(after_);
+}
+
+void RestoreSnapshotCommand::undo()
+{
+    m_->setProjectState(before_);
+}
+
 AddMarkerCommand::AddMarkerCommand(ProjectModel* m, Marker marker)
     : m_(m), marker_(std::move(marker))
 {
