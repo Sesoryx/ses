@@ -9,8 +9,16 @@
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace ses::core {
+
+namespace {
+// Settings are a small key/value document; a larger file is corrupt or
+// hostile and must not be read into memory before it is rejected.
+constexpr qint64 kMaxSettingsBytes = 1 * 1024 * 1024;
+} // namespace
 
 QString Settings::filePath()
 {
@@ -23,7 +31,12 @@ Settings Settings::load()
     QFile f(filePath());
     if (!f.open(QIODevice::ReadOnly))
         return {};
-    const auto doc = QJsonDocument::fromJson(f.readAll());
+    if (f.size() > kMaxSettingsBytes)
+        return {}; // corrupt or hostile: fall back to defaults
+    const QByteArray bytes = f.readAll();
+    if (bytes.size() > kMaxSettingsBytes)
+        return {};
+    const auto doc = QJsonDocument::fromJson(bytes);
     if (!doc.isObject())
         return {};
     return fromJson(doc.object());
@@ -67,7 +80,10 @@ QJsonObject Settings::toJson() const
 Settings Settings::fromJson(const QJsonObject& o)
 {
     Settings s;
-    s.schemaVersion = o.value(QStringLiteral("schemaVersion")).toInt(kSchemaVersion);
+    const double schema = o.value(QStringLiteral("schemaVersion")).toDouble(kSchemaVersion);
+    s.schemaVersion = std::isfinite(schema)
+                          ? int(std::clamp(schema, 0.0, double(std::numeric_limits<int>::max())))
+                          : kSchemaVersion;
     const auto theme = o.value(QStringLiteral("theme")).toString();
     s.theme = (theme == "dark" || theme == "light") ? theme : QStringLiteral("system");
     s.snap = o.value(QStringLiteral("snap")).toBool(true);
@@ -75,13 +91,19 @@ Settings Settings::fromJson(const QJsonObject& o)
     s.mixerVisible = o.value(QStringLiteral("mixerVisible")).toBool(false);
     s.dockVisible = o.value(QStringLiteral("dockVisible")).toBool(true);
     const double scale = o.value(QStringLiteral("uiScale")).toDouble(1.0);
-    s.uiScale = std::clamp(scale, 0.8, 1.6);
-    for (const auto& v : o.value(QStringLiteral("recentProjects")).toArray())
+    s.uiScale = std::isfinite(scale) ? std::clamp(scale, 0.8, 1.6) : 1.0;
+    for (const auto& v : o.value(QStringLiteral("recentProjects")).toArray()) {
+        if (s.recentProjects.size() >= 50)
+            break;
         if (v.isString())
             s.recentProjects.append(v.toString());
-    for (const auto& v : o.value(QStringLiteral("dismissedCoachMarks")).toArray())
+    }
+    for (const auto& v : o.value(QStringLiteral("dismissedCoachMarks")).toArray()) {
+        if (s.dismissedCoachMarks.size() >= 50)
+            break;
         if (v.isString())
             s.dismissedCoachMarks.append(v.toString());
+    }
 
     QJsonObject rest = o;
     for (const char* k : { "schemaVersion", "theme", "snap", "reducedMotion", "mixerVisible",

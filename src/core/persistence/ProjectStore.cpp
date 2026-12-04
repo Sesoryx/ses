@@ -19,6 +19,7 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <limits>
 
 #ifdef Q_OS_UNIX
 #  include <cerrno>
@@ -56,6 +57,10 @@ void setError(QString* out, const QString& message)
 
 bool compressSnapshot(const QByteArray& raw, QByteArray* compressed, QString* error)
 {
+    if (raw.size() > std::numeric_limits<int>::max() / 2) {
+        setError(error, QStringLiteral("project snapshot is too large to compress"));
+        return false;
+    }
     const size_t bound = ZSTD_compressBound(size_t(raw.size()));
     QByteArray out;
     out.resize(int(bound));
@@ -788,6 +793,15 @@ QString ProjectStore::hexHash(const QString& contentHash)
     QString hex = contentHash.trimmed().toLower();
     if (hex.startsWith(QStringLiteral("sha256:")))
         hex.remove(0, int(QStringLiteral("sha256:").size()));
+    // Only a real sha256 digest may be used as a filename glob. A hostile
+    // project can otherwise inject wildcards into findMediaByHash().
+    if (hex.size() != 64)
+        return {};
+    for (const QChar c : hex) {
+        const ushort u = c.unicode();
+        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f')))
+            return {};
+    }
     return hex;
 }
 

@@ -19,6 +19,8 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace ses::core {
 
@@ -26,9 +28,45 @@ namespace {
 
 constexpr int kZstdLevel = 3;
 
+// Journal object names are content hashes this process wrote (lowercase
+// sha256 hex). Anything else in index.json is untrusted input and must never
+// be joined into a filesystem path — a hash such as "../../x" would otherwise
+// turn a history load into an arbitrary-file read.
+bool isValidObjectHash(const QString& hash)
+{
+    if (hash.size() != 64)
+        return false;
+    for (const QChar c : hash) {
+        const ushort u = c.unicode();
+        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f')))
+            return false;
+    }
+    return true;
+}
+
 QString sha256Hex(const QByteArray& bytes)
 {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+qint64 clampedI64(double d, qint64 def = 0)
+{
+    if (!std::isfinite(d))
+        return def;
+    if (d >= 9223372036854775808.0)
+        return std::numeric_limits<qint64>::max();
+    if (d <= -9223372036854775808.0)
+        return std::numeric_limits<qint64>::min();
+    return qint64(d);
+}
+
+quint64 clampedU64(double d, quint64 def = 0)
+{
+    if (!std::isfinite(d) || d < 0.0)
+        return def;
+    if (d >= 18446744073709551616.0)
+        return std::numeric_limits<quint64>::max();
+    return quint64(d);
 }
 
 QByteArray serializeIndex(const QVector<JournalEntry>& entries, int cursor, quint64 nextSeq)
@@ -47,6 +85,11 @@ QByteArray serializeIndex(const QVector<JournalEntry>& entries, int cursor, quin
 
 bool compressFrame(const QByteArray& raw, QByteArray* compressed, QString* error)
 {
+    if (raw.size() > std::numeric_limits<int>::max() / 2) {
+        if (error)
+            *error = QStringLiteral("snapshot is too large to compress");
+        return false;
+    }
     const size_t bound = ZSTD_compressBound(size_t(raw.size()));
     QByteArray out;
     out.resize(int(bound));
@@ -81,13 +124,13 @@ QJsonObject JournalEntry::toJson() const
 JournalEntry JournalEntry::fromJson(const QJsonObject& o)
 {
     JournalEntry e;
-    e.seq = quint64(o.value(QStringLiteral("seq")).toDouble());
-    e.commandSeq = quint64(o.value(QStringLiteral("commandSeq")).toDouble());
+    e.seq = clampedU64(o.value(QStringLiteral("seq")).toDouble());
+    e.commandSeq = clampedU64(o.value(QStringLiteral("commandSeq")).toDouble());
     e.hash = o.value(QStringLiteral("hash")).toString();
     e.parentHash = o.value(QStringLiteral("parentHash")).toString();
     e.label = o.value(QStringLiteral("label")).toString();
-    e.timestamp = qint64(o.value(QStringLiteral("ts")).toDouble());
-    e.rawSize = qint64(o.value(QStringLiteral("rawSize")).toDouble());
+    e.timestamp = clampedI64(o.value(QStringLiteral("ts")).toDouble());
+    e.rawSize = clampedI64(o.value(QStringLiteral("rawSize")).toDouble());
     return e;
 }
 
@@ -139,6 +182,8 @@ QString SnapshotJournal::objectsDir() const
 
 QString SnapshotJournal::objectPath(const QString& hash) const
 {
+    if (!isValidObjectHash(hash))
+        return {};
     return objectsDir() + QLatin1Char('/') + objectFileName(hash);
 }
 
@@ -190,6 +235,11 @@ bool SnapshotJournal::decompressBounded(const QByteArray& compressed, QByteArray
             *error = QStringLiteral("zstd frame declares %1 bytes, above the %2 byte bound")
                          .arg(qulonglong(frameSize))
                          .arg(maxRaw);
+        return false;
+    }
+    if (frameSize > quint64(std::numeric_limits<int>::max())) {
+        if (error)
+            *error = QStringLiteral("zstd frame is too large for this build");
         return false;
     }
     QByteArray out;
@@ -271,12 +321,18 @@ bool SnapshotJournal::loadIndex(QString* error)
         if (!v.isObject())
             continue;
         const JournalEntry e = JournalEntry::fromJson(v.toObject());
-        if (e.hash.isEmpty() || e.rawSize <= 0)
-            continue; // malformed entry: skipped transparently
+        if (!isValidObjectHash(e.hash) || e.rawSize <= 0 || e.rawSize > maxRawSize())
+            continue; // malformed/hostile entry: skipped transparently
         entries_.append(e);
         nextSeq_ = std::max(nextSeq_, e.seq + 1);
     }
-    int storedCursor = root.value(QStringLiteral("cursor")).toInt(-1);
+    const qint64 storedCursorValue =
+        clampedI64(root.value(QStringLiteral("cursor")).toDouble(), -1);
+    int storedCursor = storedCursorValue < 0
+                           ? -1
+                           : (storedCursorValue > std::numeric_limits<int>::max()
+                                  ? std::numeric_limits<int>::max()
+                                  : int(storedCursorValue));
     if (entries_.isEmpty())
         storedCursor = -1;
     else
@@ -322,9 +378,9 @@ int SnapshotJournal::redo()
 
 bool SnapshotJournal::readObject(const QString& hash, QByteArray* raw, QString* error) const
 {
-    if (hash.isEmpty()) {
+    if (!isValidObjectHash(hash)) {
         if (error)
-            *error = QStringLiteral("empty object hash");
+            *error = QStringLiteral("invalid object hash");
         return false;
     }
     QByteArray compressed;

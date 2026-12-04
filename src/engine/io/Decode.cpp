@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
+#include <new>
 #include <vector>
 
 namespace ses::engine {
@@ -26,6 +28,10 @@ namespace ses::engine {
 namespace {
 
 constexpr ma_uint32 kDecodeChunkFrames = 4096;
+// A reserve is an optimization, never a promise about the file. Capping it
+// keeps a hostile header that claims an enormous frame count from turning
+// into a multi-gigabyte allocation before a single sample is read.
+constexpr long double kMaxReserveFrames = 67108864.0L; // 64 Mi frames (~512 MiB stereo f32)
 
 // Non-finite samples (hostile float WAVs) never reach the arena or the peaks.
 float decodeCleanSample(float v)
@@ -132,10 +138,10 @@ bool decodeViaMaDecoder(const QString& path, DecodedAudio& out, int targetRate,
     // CAUTION: total comes back 0 for Vorbis (stb_vorbis push mode, §2.10) —
     // reserve when known, grow while reading otherwise.
     if (total > 0) {
-        out.pcm.reserve(static_cast<std::size_t>(
-                            std::ceil(double(total) * double(targetRate) / double(nativeRate)))
-                            * 2
-                        + 2);
+        const long double projected = std::ceil(double(total) * double(targetRate)
+                                                / double(nativeRate));
+        if (projected > 0.0L && projected <= kMaxReserveFrames)
+            out.pcm.reserve(static_cast<std::size_t>(projected) * 2 + 2);
     }
 
     float buf[kDecodeChunkFrames * 2];
@@ -191,11 +197,10 @@ bool decodeViaSndfile(const QString& path, DecodedAudio& out, int targetRate,
     }
     std::vector<float> scratch(convertScratchFrames(info.samplerate, targetRate) * 2);
     if (info.frames > 0) {
-        out.pcm.reserve(static_cast<std::size_t>(
-                            std::ceil(double(info.frames) * double(targetRate)
-                                      / double(info.samplerate)))
-                            * 2
-                        + 2);
+        const long double projected = std::ceil(double(info.frames) * double(targetRate)
+                                                / double(info.samplerate));
+        if (projected > 0.0L && projected <= kMaxReserveFrames)
+            out.pcm.reserve(static_cast<std::size_t>(projected) * 2 + 2);
     }
 
     const int channels = info.channels;
@@ -235,7 +240,7 @@ bool decodeViaSndfile(const QString& path, DecodedAudio& out, int targetRate,
 
 } // namespace
 
-bool decodeFile(const QString& path, DecodedAudio& out, int targetRate)
+static bool decodeFileImpl(const QString& path, DecodedAudio& out, int targetRate)
 {
     out = DecodedAudio{};
     if (targetRate <= 0) {
@@ -268,6 +273,31 @@ bool decodeFile(const QString& path, DecodedAudio& out, int targetRate)
         out.error = firstError.isEmpty() ? QStringLiteral("unsupported or corrupt audio file")
                                          : firstError;
     return false;
+}
+
+bool decodeFile(const QString& path, DecodedAudio& out, int targetRate)
+{
+    // Decoding is the one place a hostile file can ask for an arbitrary
+    // allocation. Report failure instead of letting an exception escape a
+    // pool worker (which would terminate the process).
+    try {
+        return decodeFileImpl(path, out, targetRate);
+    } catch (const std::bad_alloc&) {
+        out = DecodedAudio{};
+        out.sampleRate = targetRate > 0 ? targetRate : 0;
+        out.error = QStringLiteral("not enough memory to decode this file");
+        return false;
+    } catch (const std::exception& e) {
+        out = DecodedAudio{};
+        out.sampleRate = targetRate > 0 ? targetRate : 0;
+        out.error = QStringLiteral("decode failed: %1").arg(QString::fromUtf8(e.what()));
+        return false;
+    } catch (...) {
+        out = DecodedAudio{};
+        out.sampleRate = targetRate > 0 ? targetRate : 0;
+        out.error = QStringLiteral("decode failed with an unknown error");
+        return false;
+    }
 }
 
 bool probeFile(const QString& path, int& sampleRate, int& channels, int64_t& frames,

@@ -21,6 +21,8 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Svg Network Test)
 
 option(SES_BUILD_TESTS "Build ses tests" ON)
 option(SES_ENABLE_TSAN "Build with ThreadSanitizer (RT gate, separate build dir)" OFF)
+option(SES_HARDEN_BINARY
+  "Enable compiler/linker hardening (stack protector, FORTIFY_SOURCE, RELRO)" ON)
 set(SES_AUDIOCPP_ROOT "" CACHE PATH
   "Root of an audio.cpp v0.9.5 library archive (include/ and lib[s]/)")
 set(SES_AUDIOCPP_SOURCE_DIR "" CACHE PATH
@@ -29,6 +31,19 @@ option(SES_FETCH_AUDIOCPP
   "Fetch and build pinned audio.cpp v0.9.5 when no local source or archive is set" OFF)
 
 add_compile_options(-Wall -Wextra)
+
+# Binary hardening (P6): stack canaries, fortified libc calls in optimized
+# builds, and a non-writable GOT / immediate binding at load. Sanitizer builds
+# keep their own instrumentation; hardening still composes with them.
+if(SES_HARDEN_BINARY AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-fstack-protector-strong)
+  if(NOT SES_ENABLE_TSAN)
+    add_compile_options($<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>)
+  endif()
+  if(UNIX AND NOT APPLE)
+    add_link_options(-Wl,-z,relro -Wl,-z,now)
+  endif()
+endif()
 
 if(SES_ENABLE_TSAN)
   message(STATUS "ThreadSanitizer enabled — use a separate build dir, e.g. build-tsan")

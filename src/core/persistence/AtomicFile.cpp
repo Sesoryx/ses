@@ -1,9 +1,12 @@
 #include "core/persistence/AtomicFile.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 
+#include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -15,6 +18,13 @@
 namespace ses::core {
 
 namespace {
+
+// Project state is bounded by the journal's 256 MiB snapshot cap; anything
+// larger is not a document this build can own. Refusing it keeps a hostile
+// file from driving an unbounded allocation before validation runs.
+constexpr qint64 kMaxDocumentBytes = 512ll * 1024 * 1024;
+
+std::atomic<quint64> s_tempCounter{0};
 
 QString errnoText()
 {
@@ -62,11 +72,13 @@ bool writeFileAtomic(const QString& path, const QByteArray& bytes, QString* erro
         return false;
     }
 
-    // Same directory → same filesystem → rename is atomic. The template
-    // makes concurrent writers of one path harmless.
-    const QString temp = dir + QStringLiteral("/.%1.%2.tmp")
+    // Same directory → same filesystem → rename is atomic. The pid+counter
+    // template makes concurrent writers of one path harmless even within one
+    // process (the GUI and journal workers share a pid).
+    const QString temp = dir + QStringLiteral("/.%1.%2.%3.tmp")
                              .arg(target.fileName())
-                             .arg(QString::number(quint64(::getpid())));
+                             .arg(QCoreApplication::applicationPid())
+                             .arg(s_tempCounter.fetch_add(1, std::memory_order_relaxed));
     {
         QFile f(temp);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -117,8 +129,38 @@ bool readFileBytes(const QString& path, QByteArray* out, QString* error)
             *error = f.errorString().isEmpty() ? errnoText() : f.errorString();
         return false;
     }
+    // Reject known-oversized regular files before allocating; then grow in
+    // bounded chunks so a special file with no size (pipe/procfs) is also
+    // stopped at the limit without ever allocating the whole object.
+    if (f.size() > kMaxDocumentBytes) {
+        if (error)
+            *error = QStringLiteral("file is larger than the %1 byte document limit")
+                         .arg(kMaxDocumentBytes);
+        return false;
+    }
+    QByteArray bytes;
+    if (f.size() > 0)
+        bytes.reserve(int(f.size()));
+    while (bytes.size() <= kMaxDocumentBytes) {
+        const qint64 room = kMaxDocumentBytes + 1 - bytes.size();
+        const QByteArray chunk = f.read(std::min<qint64>(room, 1024 * 1024));
+        if (chunk.isEmpty())
+            break;
+        bytes += chunk;
+    }
+    if (bytes.size() > kMaxDocumentBytes) {
+        if (error)
+            *error = QStringLiteral("file is larger than the %1 byte document limit")
+                         .arg(kMaxDocumentBytes);
+        return false;
+    }
+    if (f.error() != QFile::NoError) {
+        if (error)
+            *error = f.errorString().isEmpty() ? errnoText() : f.errorString();
+        return false;
+    }
     if (out)
-        *out = f.readAll();
+        *out = bytes;
     return true;
 }
 

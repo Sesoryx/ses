@@ -4,6 +4,9 @@
 #include <QJsonDocument>
 #include <QUuid>
 
+#include <cmath>
+#include <limits>
+
 namespace ses::core {
 
 QString newId()
@@ -46,10 +49,32 @@ double dbl(const QJsonObject& o, const char* key, double def)
     const auto v = o.value(QLatin1String(key));
     return v.isDouble() ? v.toDouble() : def;
 }
+// JSON numbers arrive as doubles. Converting an out-of-range or non-finite
+// double straight to int64/int is undefined; clamp instead so a hostile file
+// is rejected by validation rather than triggering UB during parsing.
 int64_t i64(const QJsonObject& o, const char* key, int64_t def = 0)
 {
     const auto v = o.value(QLatin1String(key));
-    return v.isDouble() ? int64_t(v.toDouble()) : def;
+    if (!v.isDouble())
+        return def;
+    const double d = v.toDouble();
+    if (!std::isfinite(d))
+        return def;
+    if (d >= 9223372036854775808.0) // 2^63, first double above int64 max
+        return std::numeric_limits<int64_t>::max();
+    if (d <= -9223372036854775808.0)
+        return std::numeric_limits<int64_t>::min();
+    return int64_t(d);
+}
+
+int i32(const QJsonObject& o, const char* key, int def = 0)
+{
+    const int64_t v = i64(o, key, def);
+    if (v > std::numeric_limits<int>::max())
+        return std::numeric_limits<int>::max();
+    if (v < std::numeric_limits<int>::min())
+        return std::numeric_limits<int>::min();
+    return int(v);
 }
 bool boolean(const QJsonObject& o, const char* key, bool def)
 {
@@ -232,7 +257,7 @@ Track Track::fromJson(const QJsonObject& o)
     t.name = str(o, "name", QStringLiteral("Track"));
     t.kind = str(o, "kind", QStringLiteral("audio"));
     t.color = str(o, "color", QStringLiteral("#7aa2f7"));
-    t.order = int(i64(o, "order"));
+    t.order = i32(o, "order");
     t.mute = boolean(o, "mute", false);
     t.solo = boolean(o, "solo", false);
     t.gain = dbl(o, "gain", 1.0);
@@ -273,8 +298,8 @@ MediaItem MediaItem::fromJson(const QJsonObject& o)
     m.path = str(o, "path");
     m.contentHash = str(o, "contentHash");
     m.format = str(o, "format");
-    m.sampleRate = int(i64(o, "sampleRate", 48000));
-    m.channels = int(i64(o, "channels", 2));
+    m.sampleRate = i32(o, "sampleRate", 48000);
+    m.channels = i32(o, "channels", 2);
     m.frames = i64(o, "frames");
     m.extras = remainder(o, { "id", "path", "contentHash", "format", "sampleRate", "channels", "frames" });
     return m;
@@ -466,11 +491,11 @@ QJsonObject Project::toJson() const
 Project Project::fromJson(const QJsonObject& o)
 {
     Project p;
-    p.schemaVersion = int(i64(o, "schemaVersion", kSchemaVersion));
+    p.schemaVersion = i32(o, "schemaVersion", kSchemaVersion);
     p.id = str(o, "id", newId());
     p.name = str(o, "name", QStringLiteral("Untitled"));
-    p.sampleRate = int(i64(o, "sampleRate", 48000));
-    p.bitDepthExport = int(i64(o, "bitDepthExport", 24));
+    p.sampleRate = i32(o, "sampleRate", 48000);
+    p.bitDepthExport = i32(o, "bitDepthExport", 24);
     p.createdAt = i64(o, "createdAt");
     p.modifiedAt = i64(o, "modifiedAt");
     p.tempo = dbl(o, "tempo", 120.0);

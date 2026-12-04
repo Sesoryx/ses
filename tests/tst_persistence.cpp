@@ -3,14 +3,18 @@
 #include "core/model/Project.h"
 #include "core/model/ProjectModel.h"
 #include "core/persistence/ProjectStore.h"
+#include "core/persistence/ProjectValidation.h"
 #include "core/persistence/SessionController.h"
 #include "core/persistence/SnapshotJournal.h"
 
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QtTest>
+
+#include <limits>
 
 using namespace ses::core;
 
@@ -108,6 +112,9 @@ private slots:
     void relinkCommandIsOneUndoStep();
     void relinkMacroIsOneStep();
     void diskFullClassification();
+    void journalRejectsTraversalHash();
+    void mediaHashGlobInjectionRejected();
+    void validationRejectsHostileGeometry();
 };
 
 void TestPersistence::saveReopenIdentity()
@@ -701,6 +708,132 @@ void TestPersistence::diskFullClassification()
              PersistStatus::PermissionDenied);
     QCOMPARE(ProjectStore::classifyIoError(QStringLiteral("some transient failure")),
              PersistStatus::IoError);
+}
+
+void TestPersistence::journalRejectsTraversalHash()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString bundle = tmp.filePath(QStringLiteral("Hostile.ego"));
+    {
+        ProjectStore store(bundle);
+        QVERIFY(store.ensureLayout(nullptr));
+    }
+
+    // A real, valid entry so the journal has a known-good tip.
+    const Project original = sampleProject();
+    {
+        SnapshotJournal journal(bundle);
+        QVERIFY(journal.open(nullptr));
+        QVERIFY(journal.append(original, QStringLiteral("one"), 1) >= 0);
+        journal.close();
+    }
+
+    // Inject an entry whose "hash" is a path, as a hostile index.json would.
+    const QString indexPath = bundle + QStringLiteral("/history/index.json");
+    QFile index(indexPath);
+    QVERIFY(index.open(QIODevice::ReadOnly));
+    QJsonObject root = QJsonDocument::fromJson(index.readAll()).object();
+    index.close();
+    QJsonArray entries = root.value(QStringLiteral("entries")).toArray();
+    const QString hostile = QStringLiteral("../../../../../../etc/passwd");
+    QJsonObject evil;
+    evil.insert(QStringLiteral("seq"), 99);
+    evil.insert(QStringLiteral("commandSeq"), 99);
+    evil.insert(QStringLiteral("hash"), hostile);
+    evil.insert(QStringLiteral("parentHash"), QString());
+    evil.insert(QStringLiteral("label"), QStringLiteral("hostile"));
+    evil.insert(QStringLiteral("ts"), 1);
+    evil.insert(QStringLiteral("rawSize"), 16);
+    entries.append(evil);
+    root.insert(QStringLiteral("entries"), entries);
+    root.insert(QStringLiteral("cursor"), entries.size() - 1);
+    QVERIFY(index.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QVERIFY(index.write(QJsonDocument(root).toJson()) > 0);
+    index.close();
+
+    SnapshotJournal reopened(bundle);
+    QVERIFY(reopened.open(nullptr));
+    QCOMPARE(reopened.count(), 1); // the hostile entry was dropped at load
+    QString error;
+    QVERIFY(!reopened.readObject(hostile, nullptr, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(reopened.objectPath(hostile), QString());
+    // The valid entry still restores.
+    Project out;
+    QVERIFY(reopened.restoreTarget(0, &out, &error));
+    QCOMPARE(out.toCanonicalJson(), original.toCanonicalJson());
+    reopened.close();
+}
+
+void TestPersistence::mediaHashGlobInjectionRejected()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    ProjectStore store(tmp.filePath(QStringLiteral("Glob.ego")));
+    QVERIFY(store.ensureLayout(nullptr));
+
+    QFile planted(store.mediaDir() + QStringLiteral("/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.wav"));
+    QVERIFY(planted.open(QIODevice::WriteOnly));
+    planted.write("not audio");
+    planted.close();
+
+    // A hash field is never a glob: wildcards, traversal and short digests
+    // must all resolve to "not found" instead of matching planted files.
+    QCOMPARE(store.findMediaByHash(QStringLiteral("*")), QString());
+    QCOMPARE(store.findMediaByHash(QStringLiteral("sha256:*")), QString());
+    QCOMPARE(store.findMediaByHash(QStringLiteral("../../*")), QString());
+    QCOMPARE(store.findMediaByHash(QStringLiteral("sha256:abc123")), QString());
+    QCOMPARE(store.findMediaByHash(QStringLiteral("sha256:") + QString(64, QLatin1Char('b'))),
+             QString());
+    // A real digest still resolves (the guard is a format check, not a ban).
+    QCOMPARE(store.findMediaByHash(QStringLiteral("sha256:") + QString(64, QLatin1Char('a'))),
+             QStringLiteral("media/") + QString(64, QLatin1Char('a')) + QStringLiteral(".wav"));
+}
+
+void TestPersistence::validationRejectsHostileGeometry()
+{
+    // The baseline fixture is valid.
+    QVERIFY(validateProjectJson(sampleProject().toCanonicalJson(), nullptr).ok);
+
+    Project p = sampleProject();
+    Clip& clip = p.tracks.first().clips.first();
+    clip.timelineStart = 1;
+    clip.length = std::numeric_limits<int64_t>::max();
+    ValidationResult v = validateProjectJson(p.toCanonicalJson(), nullptr);
+    QVERIFY(!v.ok);
+    QCOMPARE(v.reason, ValidationError::Semantic);
+
+    // A clip that ends after the 24-hour project limit is refused.
+    p = sampleProject();
+    p.tracks.first().clips.first().timelineStart =
+        int64_t(p.sampleRate) * 24 * 60 * 60;
+    p.tracks.first().clips.first().length = 1;
+    QVERIFY(!validateProjectJson(p.toCanonicalJson(), nullptr).ok);
+
+    // Non-finite automation is refused even before it can reach the mixer.
+    p = sampleProject();
+    p.tracks.first().automation.first().points.first().value =
+        std::numeric_limits<double>::infinity();
+    QVERIFY(!validateProjectJson(p.toJson(), nullptr).ok);
+
+    // Out-of-range JSON numbers are clamped during parsing (never UB) and
+    // then rejected as semantic errors.
+    QJsonObject huge = sampleProject().toJson();
+    huge.insert(QStringLiteral("schemaVersion"), 1.0e300);
+    QCOMPARE(validateProjectJson(huge, nullptr).reason, ValidationError::SchemaTooNew);
+
+    huge = sampleProject().toJson();
+    QJsonArray tracks = huge.value(QStringLiteral("tracks")).toArray();
+    QJsonObject track = tracks.first().toObject();
+    QJsonArray clips = track.value(QStringLiteral("clips")).toArray();
+    QJsonObject clipObj = clips.first().toObject();
+    clipObj.insert(QStringLiteral("timelineStart"), 1.0e300);
+    clips[0] = clipObj;
+    track.insert(QStringLiteral("clips"), clips);
+    tracks[0] = track;
+    huge.insert(QStringLiteral("tracks"), tracks);
+    QCOMPARE(validateProjectJson(huge, nullptr).reason, ValidationError::Semantic);
 }
 
 QTEST_GUILESS_MAIN(TestPersistence)

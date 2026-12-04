@@ -54,6 +54,8 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace ses::ui {
 
@@ -1117,8 +1119,13 @@ void MainWindow::importFiles(const QStringList& paths)
         // PCM arena); short files keep the whole-decode path. The gate is
         // on projected project-rate frames so a 44.1 kHz file is judged by
         // what playback actually holds.
-        const int64_t projectFrames =
-            sampleRate > 0 ? frames * model_.project().sampleRate / sampleRate : frames;
+        const int64_t projectRate = model_.project().sampleRate;
+        int64_t projectFrames = frames;
+        if (sampleRate > 0 && frames > 0 && projectRate > 0) {
+            projectFrames = frames > std::numeric_limits<int64_t>::max() / projectRate
+                                ? std::numeric_limits<int64_t>::max()
+                                : frames * projectRate / sampleRate;
+        }
         if (engine::shouldStream(projectFrames)) {
             streamingPool_.request(path, projectFrames, model_.project().sampleRate);
         } else {

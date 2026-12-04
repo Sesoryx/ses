@@ -2068,6 +2068,35 @@ private slots:
         QVERIFY(!ok2);
         QVERIFY(!rejected.mix.valid);
     }
+
+    void clipEndSaturatesInsteadOfOverflowing()
+    {
+        Clip c;
+        c.timelineStart = std::numeric_limits<int64_t>::max() - 4;
+        c.length = 10;
+        QCOMPARE(c.end(), std::numeric_limits<int64_t>::max());
+
+        c.timelineStart = 100;
+        c.length = 25;
+        QCOMPARE(c.end(), int64_t(125));
+    }
+
+    void streamingRingRejectsOutOfRangeReads()
+    {
+        StreamingRing ring(1024);
+        const float frame[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        QCOMPARE(ring.writeFrames(frame, 2), std::size_t(2));
+
+        std::vector<float> out(8 * 2, 42.0f);
+        QCOMPARE(ring.readFrames(std::numeric_limits<int64_t>::max() - 3, out.data(), 8),
+                 std::size_t(0));
+        for (const float v : out)
+            QCOMPARE(v, 0.0f);
+        QVERIFY(!ring.hasFrames(std::numeric_limits<int64_t>::max() - 3, 8));
+
+        // Negative positions are silence, never a wrapped ring index.
+        QCOMPARE(ring.readFrames(-5, out.data(), 8), std::size_t(0));
+    }
 };
 
 QTEST_GUILESS_MAIN(TestCore)

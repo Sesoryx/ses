@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace ses::core {
@@ -65,7 +66,7 @@ public:
     // Consumer (RT): record the source frame it is about to read.
     void setWant(int64_t absStart) const noexcept
     {
-        wantAbs_.store(absStart, std::memory_order_release);
+        wantAbs_.store(absStart < 0 ? 0 : absStart, std::memory_order_release);
     }
 
     // Producer: discard everything and start writing at absStart. The old
@@ -102,6 +103,8 @@ public:
         if (n == 0)
             return 0;
         const int64_t base = writeAbs_.load(std::memory_order_relaxed);
+        if (base > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(n))
+            return 0; // the address space is exhausted: never wrap the counter
         const std::size_t slot = static_cast<std::size_t>(base % capacityFrames_);
         // Copy in at most two contiguous runs (ring wrap).
         const std::size_t first = n < static_cast<std::size_t>(capacityFrames_) - slot
@@ -127,6 +130,10 @@ public:
     {
         if (!out || frameCount == 0)
             return 0;
+        if (absStart < 0) {
+            std::fill_n(out, frameCount * 2, 0.0f);
+            return 0;
+        }
         const int64_t write = writeAbs_.load(std::memory_order_acquire);
         const int64_t validFrom = validFrom_.load(std::memory_order_acquire);
         // Oldest frame still in the ring (frames before it were overwritten
@@ -141,7 +148,7 @@ public:
         std::size_t firstValid = frameCount;
         std::size_t lastValid = 0;
         if (capacityFrames_ > 0 && frameCount > 0) {
-            const int64_t last = absStart + static_cast<int64_t>(frameCount) - 1;
+            const int64_t last = satAdd(absStart, frameCountI64(frameCount) - 1);
             if (last >= oldest && absStart < write) {
                 const int64_t lo = absStart > oldest ? absStart : oldest;
                 const int64_t hi = last < write - 1 ? last : write - 1;
@@ -181,6 +188,8 @@ public:
     {
         if (count == 0)
             return true;
+        if (absStart < 0)
+            return false;
         const int64_t write = writeAbs_.load(std::memory_order_acquire);
         const int64_t validFrom = validFrom_.load(std::memory_order_acquire);
         int64_t oldest = write - capacityFrames_;
@@ -188,10 +197,26 @@ public:
             oldest = validFrom;
         if (oldest < 0)
             oldest = 0;
-        return absStart >= oldest && absStart + static_cast<int64_t>(count) <= write;
+        return absStart >= oldest && satAdd(absStart, frameCountI64(count)) <= write;
     }
 
 private:
+    static int64_t satAdd(int64_t a, int64_t b) noexcept
+    {
+        if (b > 0 && a > std::numeric_limits<int64_t>::max() - b)
+            return std::numeric_limits<int64_t>::max();
+        if (b < 0 && a < std::numeric_limits<int64_t>::min() - b)
+            return std::numeric_limits<int64_t>::min();
+        return a + b;
+    }
+
+    static int64_t frameCountI64(std::size_t n) noexcept
+    {
+        return n > std::size_t(std::numeric_limits<int64_t>::max())
+                   ? std::numeric_limits<int64_t>::max()
+                   : static_cast<int64_t>(n);
+    }
+
     const int64_t capacityFrames_;
     std::vector<float> data_; // capacityFrames_ * 2 floats, RT-owned after ctor
     mutable std::atomic<int64_t> writeAbs_{0};

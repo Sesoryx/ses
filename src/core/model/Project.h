@@ -7,6 +7,7 @@
 #include <QString>
 #include <QVector>
 #include <cstdint>
+#include <limits>
 
 namespace ses::core {
 
@@ -37,7 +38,15 @@ struct Clip {
     QJsonObject aiMeta;       // prompt/seed/model for AI-generated clips (§7.7)
     QJsonObject extras;
 
-    int64_t end() const { return timelineStart + length; }
+    // Saturating end: a hostile or corrupt file must never turn a timeline
+    // query into signed-overflow UB. Validation rejects such positions, but
+    // in-memory states (undo, commands) still route through here.
+    int64_t end() const
+    {
+        if (length > 0 && timelineStart > std::numeric_limits<int64_t>::max() - length)
+            return std::numeric_limits<int64_t>::max();
+        return timelineStart + length;
+    }
     QJsonObject toJson() const;
     static Clip fromJson(const QJsonObject& o);
 };
