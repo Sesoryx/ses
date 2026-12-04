@@ -185,19 +185,11 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
     const float gain = std::isfinite(clip.gain) ? clip.gain : 0.0f;
     const float pan = std::isfinite(clip.pan) ? std::clamp(clip.pan, -1.0f, 1.0f) : 0.0f;
     const float trackGain = std::isfinite(clip.trackGain) ? clip.trackGain : 0.0f;
-    const core::FadeCurveType fadeInCurve = core::fadeCurveFromString(clip.fadeIn.curve);
-    const core::FadeCurveType fadeOutCurve = core::fadeCurveFromString(clip.fadeOut.curve);
     // Per-sample track stage (DESIGN §4.2/§4.6): clip gain x the
     // track.gain automation (fallback: static track gain) x fades; pan
     // likewise from track.pan automation. Stateless, allocation-free;
     // the math is the golden-tested core::automationValueAt, so RT and
     // the bounce agree exactly. Empty lanes read the statics.
-    const auto sampleGain = [&](int64_t src) -> float {
-        const float autoGain = float(core::automationValueAt(
-            clip.gainAutomation, trackGain, clip.timelineStart + src));
-        return gain * (std::isfinite(autoGain) ? autoGain : 0.0f)
-            * fadeGainAt(clip, src, fadeInCurve, fadeOutCurve);
-    };
     const auto samplePan = [&](int64_t src, float& leftPan, float& rightPan) {
         const float autoPan = float(core::automationValueAt(
             clip.panAutomation, pan, clip.timelineStart + src));
@@ -248,6 +240,14 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
         }
         return;
     }
+    const core::FadeCurveType fadeInCurve = core::fadeCurveFromString(clip.fadeIn.curve);
+    const core::FadeCurveType fadeOutCurve = core::fadeCurveFromString(clip.fadeOut.curve);
+    const auto sampleGain = [&](int64_t src) -> float {
+        const float autoGain = float(core::automationValueAt(
+            clip.gainAutomation, trackGain, clip.timelineStart + src));
+        return gain * (std::isfinite(autoGain) ? autoGain : 0.0f)
+            * fadeGainAt(clip, src, fadeInCurve, fadeOutCurve);
+    };
 
     if (streaming) {
         // Long-file path (P2 task 4): pull the block from the prefetch
@@ -357,7 +357,6 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
     // Loose clips (no/overflowing track bus): both buses, no track chain.
     {
         float* sum = trackScratch_.data();
-        std::fill_n(sum, frames * 2, 0.0f);
         bool any = false;
         for (const core::PlanClip& clip : plan.clips) {
             if (clip.trackBus >= 0 && clip.trackBus < nTracks)
@@ -366,6 +365,8 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
                 break;
             if (clip.muted || clip.length <= 0 || (!clip.stream && !clip.samples))
                 continue;
+            if (!any)
+                std::fill_n(sum, frames * 2, 0.0f);
             mixClipInto(clip, playhead, frames, sum);
             any = true;
             ++used;

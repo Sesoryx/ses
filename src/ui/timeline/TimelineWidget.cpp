@@ -231,13 +231,15 @@ void TimelineWidget::paintEvent(QPaintEvent*)
     // Lane backgrounds + grid (under clips).
     const double step = niceStepSec();
     const double startSec = horizontalScrollBar()->value() / pxPerSec_;
+    const QColor bgAlt = th->color(QStringLiteral("bgAlt"));
+    const QColor border = th->color(QStringLiteral("border"));
     for (int i = 0; i < proj.tracks.size(); ++i) {
         const int y = laneTop(i);
         if (y + trackH_ < kRulerHeight || y > H)
             continue;
         if (i % 2 == 1)
-            p.fillRect(QRect(0, y, W, trackH_), th->color(QStringLiteral("bgAlt")));
-        p.setPen(th->color(QStringLiteral("border")));
+            p.fillRect(QRect(0, y, W, trackH_), bgAlt);
+        p.setPen(border);
         p.drawLine(0, y + trackH_ - 1, W, y + trackH_ - 1);
     }
     p.setPen(QPen(th->color(QStringLiteral("grid")), 1));

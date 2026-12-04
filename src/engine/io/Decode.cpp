@@ -57,10 +57,8 @@ std::size_t convertScratchFrames(int nativeRate, int targetRate)
 void appendConverted(DecodedAudio& out, core::PeakBuilder& peaks,
                      const float* data, std::size_t frames)
 {
-    const std::size_t base = out.pcm.size();
-    out.pcm.resize(base + frames * 2);
-    std::copy_n(data, frames * 2, out.pcm.data() + base);
-    decodeFoldPeaks(peaks, out.pcm.data() + base, frames);
+    out.pcm.insert(out.pcm.end(), data, data + frames * 2);
+    decodeFoldPeaks(peaks, data, frames);
 }
 
 // Native-rate interleaved stereo chunk → soxr VHQ → out.pcm at the target

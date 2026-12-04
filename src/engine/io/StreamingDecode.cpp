@@ -246,11 +246,8 @@ bool convertInto(Resampler& rs, const float* stereo, std::size_t frames,
         std::size_t consumed = 0;
         const std::size_t made = rs.process(stereo + done * 2, frames - done,
                                             scratch.data(), scratch.size() / 2, consumed);
-        if (made > 0) {
-            const std::size_t base = staging.size();
-            staging.resize(base + made * 2);
-            std::copy_n(scratch.data(), made * 2, staging.data() + base);
-        }
+        if (made > 0)
+            staging.insert(staging.end(), scratch.data(), scratch.data() + made * 2);
         done += consumed;
         if (consumed == 0 && made == 0)
             return false;
@@ -266,9 +263,7 @@ bool flushInto(Resampler& rs, std::vector<float>& scratch, std::vector<float>& s
                                             scratch.size() / 2, consumed);
         if (made == 0)
             return true;
-        const std::size_t base = staging.size();
-        staging.resize(base + made * 2);
-        std::copy_n(scratch.data(), made * 2, staging.data() + base);
+        staging.insert(staging.end(), scratch.data(), scratch.data() + made * 2);
     }
     return false;
 }
@@ -338,7 +333,8 @@ std::size_t StreamingDecoder::readFrames(float* out, std::size_t maxFrames)
                 continue;
             }
             std::vector<float>& stereo = im.stereoScratch;
-            stereo.resize(std::size_t(got) * 2);
+            if (stereo.size() < std::size_t(got) * 2)
+                stereo.resize(std::size_t(got) * 2);
             const int ch = im.sfChannels;
             for (sf_count_t i = 0; i < got; ++i) {
                 const float left = ch == 1 ? im.native[std::size_t(i)]

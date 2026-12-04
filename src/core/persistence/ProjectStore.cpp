@@ -101,7 +101,8 @@ bool parseAutosaveName(const QString& fileName, qint64* timestamp, QString* hash
     if (h.size() != 64)
         return false;
     for (const QChar c : h) {
-        if (!c.isDigit() && (c.toLower() < QLatin1Char('a') || c.toLower() > QLatin1Char('f')))
+        const QChar ec = c.toLower();
+        if (!c.isDigit() && (ec < QLatin1Char('a') || ec > QLatin1Char('f')))
             return false;
     }
     if (timestamp)

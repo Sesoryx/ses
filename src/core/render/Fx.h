@@ -110,8 +110,9 @@ inline BiquadCoeffs biquadPeaking(double sampleRate, double freq, double gainDb,
     const double a = std::pow(10.0, gainDb / 40.0);
     const double w0 = 2.0 * M_PI * freq / sampleRate;
     const double alpha = std::sin(w0) / (2.0 * q);
-    return detail::normalize(1.0 + alpha * a, -2.0 * std::cos(w0), 1.0 - alpha * a,
-                             1.0 + alpha / a, -2.0 * std::cos(w0), 1.0 - alpha / a);
+    const double cw = std::cos(w0);
+    return detail::normalize(1.0 + alpha * a, -2.0 * cw, 1.0 - alpha * a,
+                             1.0 + alpha / a, -2.0 * cw, 1.0 - alpha / a);
 }
 
 // ---- immutable spec -----------------------------------------------------------------
