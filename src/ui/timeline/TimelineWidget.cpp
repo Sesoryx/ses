@@ -3,6 +3,7 @@
 #include "core/commands/Commands.h"
 #include "core/render/Automation.h"
 #include "core/render/FadeCurve.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QAction>
@@ -93,7 +94,7 @@ void TimelineWidget::setTool(Tool t)
 int64_t TimelineWidget::sampleAtX(int viewportX) const
 {
     const double sec = (viewportX + horizontalScrollBar()->value()) / pxPerSec_;
-    return std::max<int64_t>(0, int64_t(sec * model_->project().sampleRate));
+    return std::max<int64_t>(0, std::llround(sec * model_->project().sampleRate));
 }
 
 int TimelineWidget::xOfSample(int64_t sample) const
@@ -145,7 +146,7 @@ void TimelineWidget::updateScrollbars()
     const int contentW = int(double(dur) / proj.sampleRate * pxPerSec_) + 240;
     horizontalScrollBar()->setRange(0, std::max(0, contentW - viewport()->width()));
     horizontalScrollBar()->setPageStep(viewport()->width());
-    const int contentH = int(proj.tracks.size()) * trackH_ + 60;
+    const int contentH = int(proj.tracks.size()) * trackH_ + metrics::space(7) + metrics::space(4);
     verticalScrollBar()->setRange(0, std::max(0, contentH - (viewport()->height() - kRulerHeight)));
     verticalScrollBar()->setPageStep(std::max(1, viewport()->height() - kRulerHeight));
 }
@@ -174,7 +175,7 @@ void TimelineWidget::zoomToFit()
     if (dur <= 0)
         return;
     const double sec = double(dur) / model_->project().sampleRate;
-    pxPerSec_ = std::clamp((viewport()->width() - 48) / sec, 2.0, 20000.0);
+    pxPerSec_ = std::clamp((viewport()->width() - metrics::space(7)) / sec, 2.0, 20000.0);
     horizontalScrollBar()->setValue(0);
     updateScrollbars();
     emit zoomChanged(pxPerSec_);
@@ -239,7 +240,7 @@ void TimelineWidget::paintEvent(QPaintEvent*)
             continue;
         if (i % 2 == 1)
             p.fillRect(QRect(0, y, W, trackH_), bgAlt);
-        p.setPen(border);
+        p.setPen(alpha(border, 190));
         p.drawLine(0, y + trackH_ - 1, W, y + trackH_ - 1);
     }
     p.setPen(QPen(th->color(QStringLiteral("grid")), 1));
@@ -313,15 +314,15 @@ void TimelineWidget::drawRuler(QPainter& p)
     const double step = niceStepSec();
     const double startSec = horizontalScrollBar()->value() / pxPerSec_;
     QFont f = font();
-    f.setPixelSize(10);
+    f.setPixelSize(metrics::fontMicro());
     p.setFont(f);
     for (double t = std::floor(startSec / step) * step; t * pxPerSec_ - horizontalScrollBar()->value() < W; t += step) {
         const int x = int(t * pxPerSec_) - horizontalScrollBar()->value();
         if (x < 0)
             continue;
         p.setPen(th->color(QStringLiteral("ruler")));
-        p.drawLine(x, kRulerHeight - 7, x, kRulerHeight - 1);
-        p.drawText(x + 4, 12, timeLabel(t));
+        p.drawLine(x, kRulerHeight - 9, x, kRulerHeight - 1);
+        p.drawText(x + 4, 15, timeLabel(t));
         // Minor ticks.
         for (int k = 1; k < 5; ++k) {
             const int mx = int((t + step * k / 5.0) * pxPerSec_) - horizontalScrollBar()->value();
@@ -339,17 +340,20 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
     const ClipTrim tr = preview_.value(clip.id, ClipTrim{ clip.sourceOffset, clip.length, clip.timelineStart });
     const double x = xOfSample(tr.timelineStart);
     const double w = std::max(2.0, double(tr.length) / rate * pxPerSec_);
-    const QRectF r(x, laneY + 5, w, trackH_ - 10);
+    const QRectF r(x, laneY + 6, w, trackH_ - 12);
+    const int radius = metrics::radiusSmall();
 
-    QColor fill = blend(th->color(QStringLiteral("clipFill")), QColor(track.color), 0.16);
+    QColor fill = blend(th->color(QStringLiteral("clipFill")), QColor(track.color), 0.14);
     if (clip.muted)
         fill = blend(fill, th->color(QStringLiteral("bg")), 0.55);
     p.setPen(Qt::NoPen);
     p.setBrush(fill);
-    p.drawRoundedRect(r, 4, 4);
+    p.drawRoundedRect(r, radius, radius);
 
     // Track-color identity strip.
-    p.fillRect(QRectF(x, laneY + 5, w, 3), alpha(QColor(track.color), 170));
+    p.setPen(Qt::NoPen);
+    p.setBrush(alpha(QColor(track.color), 190));
+    p.drawRoundedRect(QRectF(x, laneY + 6, w, 2), 1, 1);
 
     // Waveform (decoded peak-LOD blit, P1 task 5): pick the pyramid level
     // whose buckets fit one pixel column and fold the few it spans per column.
@@ -407,7 +411,10 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
                        QPointF(std::min(hx + r.height(), r.right()), r.top()));
         p.restore();
     } else {
-        p.setPen(th->color(QStringLiteral("textSecondary")));
+        QFont df = font();
+        df.setPixelSize(metrics::fontSmall());
+        p.setFont(df);
+        p.setPen(th->color(QStringLiteral("textTertiary")));
         p.drawText(r, Qt::AlignCenter, QStringLiteral("decode pending"));
     }
 
@@ -441,7 +448,7 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
         }
         shade.closeSubpath();
         p.setPen(Qt::NoPen);
-        p.setBrush(alpha(th->color(QStringLiteral("bg")), 130));
+        p.setBrush(alpha(th->color(QStringLiteral("bg")), 140));
         p.drawPath(shade);
         p.setPen(QPen(th->color(QStringLiteral("waveformPeak")), 1.2));
         p.setBrush(Qt::NoBrush);
@@ -473,19 +480,19 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
 
     // Name.
     QFont f = font();
-    f.setPixelSize(11);
+    f.setPixelSize(metrics::fontSmall());
     p.setFont(f);
     p.setPen(clip.muted ? th->color(QStringLiteral("textSecondary")) : th->color(QStringLiteral("text")));
     const QString name = clip.name.isEmpty() ? QStringLiteral("(unnamed)") : clip.name;
-    p.drawText(QRectF(x + 5, laneY + 9, w - 24, 14), Qt::AlignLeft | Qt::AlignVCenter,
+    p.drawText(QRectF(x + 6, laneY + 10, w - 24, 14), Qt::AlignLeft | Qt::AlignVCenter,
                p.fontMetrics().elidedText(name, Qt::ElideRight, int(w - 24)));
     if (missing) {
         QFont mf = font();
-        mf.setPixelSize(9);
+        mf.setPixelSize(metrics::fontMicro());
         mf.setBold(true);
         p.setFont(mf);
         p.setPen(th->color(QStringLiteral("warning")));
-        p.drawText(QRectF(x + 5, laneY + 23, std::max(0.0, w - 10), 12),
+        p.drawText(QRectF(x + 6, laneY + 25, std::max(0.0, w - 10), 12),
                    Qt::AlignLeft | Qt::AlignVCenter,
                    p.fontMetrics().elidedText(QStringLiteral("MEDIA MISSING"), Qt::ElideRight,
                                               int(std::max(0.0, w - 10))));
@@ -496,17 +503,24 @@ void TimelineWidget::drawClip(QPainter& p, const Track& track, const Clip& clip,
         const bool isA = track.abRouting == QLatin1String("A");
         p.setPen(isA ? th->color(QStringLiteral("accent")) : th->color(QStringLiteral("warning")));
         QFont bf = font();
-        bf.setPixelSize(10);
+        bf.setPixelSize(metrics::fontMicro());
         bf.setBold(true);
         p.setFont(bf);
-        p.drawText(QRectF(x + w - 18, laneY + 9, 14, 14), Qt::AlignCenter, isA ? QStringLiteral("A") : QStringLiteral("B"));
+        p.drawText(QRectF(x + w - 18, laneY + 10, 14, 14), Qt::AlignCenter, isA ? QStringLiteral("A") : QStringLiteral("B"));
+    }
+
+    // Hover affordance: a quiet outline on the clip body.
+    if (hoverClip_ == clip.id && hoverKind_ == Drag::Move && !selection_.contains(clip.id)) {
+        p.setPen(QPen(th->color(QStringLiteral("borderStrong")), 1));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
     }
 
     // Selection outline.
     if (selection_.contains(clip.id)) {
         p.setPen(QPen(th->color(QStringLiteral("selection")), 2));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), 4, 4);
+        p.drawRoundedRect(r.adjusted(-1, -1, 1, 1), radius, radius);
     }
 }
 
@@ -538,7 +552,7 @@ TimelineWidget::Hit TimelineWidget::hitTest(const QPoint& pos) const
         const Clip& c = track.clips[i];
         const double x = xOfSample(c.timelineStart);
         const double w = std::max(2.0, double(c.length) / model_->project().sampleRate * pxPerSec_);
-        const QRectF r(x, laneTop(ti) + 5, w, trackH_ - 10);
+        const QRectF r(x, laneTop(ti) + 6, w, trackH_ - 12);
         if (!r.adjusted(-2, 0, 2, 0).contains(pos))
             continue;
         h.clipId = c.id;
@@ -692,8 +706,8 @@ void TimelineWidget::drawAutomation(QPainter& p)
             continue;
         const Track& track = proj.tracks[i];
         for (const AutoStrip& s : automationStrips(i)) {
-            p.fillRect(s.rect, alpha(th->color(QStringLiteral("panel")), 120));
-            p.setPen(QPen(alpha(laneColor, 80), 1));
+            p.fillRect(s.rect, alpha(th->color(QStringLiteral("panel")), 140));
+            p.setPen(QPen(alpha(laneColor, 90), 1));
             p.drawLine(s.rect.left(), s.rect.top(), s.rect.right(), s.rect.top());
             const auto range = laneRange(s.target);
             // P4 (ROADMAP Remaining): an automation lane whose target the plan
@@ -706,7 +720,7 @@ void TimelineWidget::drawAutomation(QPainter& p)
             p.setPen(QPen(alpha(laneColor, 60), 1, Qt::DashLine));
             p.drawLine(s.rect.left(), dy, s.rect.right(), dy);
             QFont f = font();
-            f.setPixelSize(9);
+            f.setPixelSize(metrics::fontMicro());
             p.setFont(f);
             p.setPen(alpha(laneColor, 210));
             QString label;

@@ -91,6 +91,8 @@ void ThemeManager::apply()
     const QHash<QString, QString>& tokens = dark ? dark_ : light_;
 
     // QSS: substitute @tokens, longest keys first so @bg never eats @bgAlt.
+    // Colors resolve through QPalette roles; metric tokens (spacing, radii,
+    // type sizes, control heights) pass through from the token JSON.
     QFile tf(QStringLiteral(":/theme/app.qss.template"));
     QString qss;
     if (tf.open(QIODevice::ReadOnly))
@@ -99,28 +101,22 @@ void ThemeManager::apply()
     std::sort(keys.begin(), keys.end(), [](const QString& a, const QString& b) {
         return a.size() > b.size();
     });
-    static const QHash<QString, QString> paletteRoles = {
-        { QStringLiteral("radius"), QStringLiteral("8px") },
-        { QStringLiteral("radiusSmall"), QStringLiteral("5px") },
-        { QStringLiteral("spacing"), QStringLiteral("8px") },
-        { QStringLiteral("fontBase"), QStringLiteral("13px") },
-        { QStringLiteral("fontSmall"), QStringLiteral("11px") },
-        { QStringLiteral("fontTitle"), QStringLiteral("15px") },
+    static const QHash<QString, QString> colorRoles = {
         { QStringLiteral("bg"), QStringLiteral("palette(window)") },
         { QStringLiteral("bgAlt"), QStringLiteral("palette(alternatebase)") },
         { QStringLiteral("panel"), QStringLiteral("palette(base)") },
         { QStringLiteral("panelAlt"), QStringLiteral("palette(midlight)") },
         { QStringLiteral("border"), QStringLiteral("palette(mid)") },
+        { QStringLiteral("borderStrong"), QStringLiteral("palette(shadow)") },
         { QStringLiteral("text"), QStringLiteral("palette(windowtext)") },
         { QStringLiteral("textSecondary"), QStringLiteral("palette(placeholdertext)") },
+        { QStringLiteral("textTertiary"), QStringLiteral("palette(dark)") },
         { QStringLiteral("accent"), QStringLiteral("palette(highlight)") },
         { QStringLiteral("accentHover"), QStringLiteral("palette(link)") },
         { QStringLiteral("accentText"), QStringLiteral("palette(highlightedtext)") },
         { QStringLiteral("danger"), QStringLiteral("palette(brighttext)") },
         { QStringLiteral("warning"), QStringLiteral("palette(linkvisited)") },
         { QStringLiteral("ok"), QStringLiteral("palette(light)") },
-        { QStringLiteral("waveform"), QStringLiteral("palette(dark)") },
-        { QStringLiteral("waveformPeak"), QStringLiteral("palette(shadow)") },
         { QStringLiteral("clipFill"), QStringLiteral("palette(button)") },
         { QStringLiteral("clipFillAlt"), QStringLiteral("palette(tooltipbase)") },
         { QStringLiteral("automation"), QStringLiteral("palette(tooltiptext)") },
@@ -128,9 +124,12 @@ void ThemeManager::apply()
         { QStringLiteral("playhead"), QStringLiteral("palette(brighttext)") },
         { QStringLiteral("ruler"), QStringLiteral("palette(buttontext)") },
         { QStringLiteral("grid"), QStringLiteral("palette(alternatebase)") },
+        // borderControl resolves through QPalette::Accent (kept distinct from
+        // Highlight/accent); no re-parse needed on theme switch.
+        { QStringLiteral("borderControl"), QStringLiteral("palette(accent)") },
     };
     for (const auto& k : keys)
-        qss.replace(QLatin1Char('@') + k, paletteRoles.value(k, tokens.value(k)));
+        qss.replace(QLatin1Char('@') + k, colorRoles.value(k, tokens.value(k)));
 
     // QPalette for native dialogs / fallback. Secondary text uses the
     // contrast-checked textSecondary role — never QPalette::Mid.
@@ -151,15 +150,18 @@ void ThemeManager::apply()
         pal.setColor(QPalette::BrightText, color(QStringLiteral("danger")));
         pal.setColor(QPalette::Light, color(QStringLiteral("ok")));
         pal.setColor(QPalette::Midlight, color(QStringLiteral("panelAlt")));
-        pal.setColor(QPalette::Dark, color(QStringLiteral("waveform")));
+        pal.setColor(QPalette::Dark, color(QStringLiteral("textTertiary")));
         pal.setColor(QPalette::Mid, color(QStringLiteral("border")));
-        pal.setColor(QPalette::Shadow, color(QStringLiteral("waveformPeak")));
+        pal.setColor(QPalette::Shadow, color(QStringLiteral("borderStrong")));
         pal.setColor(QPalette::Highlight, accent);
         pal.setColor(QPalette::HighlightedText, color(QStringLiteral("accentText")));
+        // Qt 6.6+ accent role backs @borderControl in QSS (palette(accent));
+        // distinct from Highlight so control boundaries stay independently tunable.
+        pal.setColor(QPalette::Accent, color(QStringLiteral("borderControl")));
         pal.setColor(QPalette::ToolTipBase, color(QStringLiteral("clipFillAlt")));
         pal.setColor(QPalette::ToolTipText, color(QStringLiteral("automation")));
         pal.setColor(QPalette::PlaceholderText, secondary);
-        pal.setColor(QPalette::Link, accent);
+        pal.setColor(QPalette::Link, color(QStringLiteral("accentHover")));
         pal.setColor(QPalette::LinkVisited, color(QStringLiteral("warning")));
         pal.setColor(QPalette::Disabled, QPalette::Text, secondary);
         pal.setColor(QPalette::Disabled, QPalette::ButtonText, secondary);
@@ -170,7 +172,8 @@ void ThemeManager::apply()
             styleSheetApplied_ = true;
         } else {
             // Refresh existing widgets against the changed palette without
-            // reparsing the entire app stylesheet on every theme toggle.
+            // reparsing the entire app stylesheet on every theme toggle
+            // (theme toggle stays well under 100 ms).
             const auto widgets = QApplication::allWidgets();
             for (QWidget* widget : widgets) {
                 widget->style()->unpolish(widget);
@@ -203,6 +206,16 @@ QString ThemeManager::token(const QString& key) const
 QStringList ThemeManager::tokenKeys() const
 {
     return (resolvedDark_ ? dark_ : light_).keys();
+}
+
+int ThemeManager::pixels(const QString& key, int fallback) const
+{
+    QString value = token(key).trimmed();
+    if (value.endsWith(QLatin1String("px"), Qt::CaseInsensitive))
+        value.chop(2);
+    bool ok = false;
+    const int px = value.toInt(&ok);
+    return ok ? px : fallback;
 }
 
 double ThemeManager::contrastRatio(const QColor& a, const QColor& b)

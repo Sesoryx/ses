@@ -18,7 +18,7 @@ QCache<QString, QImage>& iconCache()
     return cache;
 }
 
-QColor tintFor(QIcon::Mode mode)
+QColor tintFor(QIcon::Mode mode, QIcon::State state)
 {
     ThemeManager* t = ThemeManager::instance();
     switch (mode) {
@@ -27,6 +27,11 @@ QColor tintFor(QIcon::Mode mode)
     case QIcon::Selected: return t->color(QStringLiteral("accent"));
     case QIcon::Normal: break;
     }
+    // Checked tool buttons carry the accent on a quiet surface, so their
+    // icons tint with the accent too (the QSS never uses a filled accent
+    // background for a checked control).
+    if (state == QIcon::On)
+        return t->color(QStringLiteral("accent"));
     return t->color(QStringLiteral("text"));
 }
 
@@ -64,18 +69,20 @@ QImage renderTinted(const QString& name, const QSize& size, qreal dpr, const QCo
     return img;
 }
 
-QImage cachedTinted(const QString& name, const QSize& size, qreal dpr, QIcon::Mode mode)
+QImage cachedTinted(const QString& name, const QSize& size, qreal dpr, QIcon::Mode mode,
+                    QIcon::State state)
 {
-    const QString key = QStringLiteral("%1|%2x%3|%4|%5|%6")
+    const QString key = QStringLiteral("%1|%2x%3|%4|%5|%6|%7")
                             .arg(name)
                             .arg(size.width())
                             .arg(size.height())
                             .arg(dpr)
                             .arg(int(mode))
+                            .arg(int(state))
                             .arg(ThemeManager::instance()->generation());
     if (const QImage* hit = iconCache().object(key))
         return *hit;
-    QImage img = renderTinted(name, size, dpr, tintFor(mode));
+    QImage img = renderTinted(name, size, dpr, tintFor(mode, state));
     iconCache().insert(key, new QImage(img), int(img.sizeInBytes()));
     return img;
 }
@@ -87,16 +94,16 @@ TintedIconEngine::TintedIconEngine(QString name)
 {
 }
 
-void TintedIconEngine::paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State)
+void TintedIconEngine::paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state)
 {
     const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
-    const QImage img = cachedTinted(name_, rect.size(), dpr, mode);
+    const QImage img = cachedTinted(name_, rect.size(), dpr, mode, state);
     painter->drawImage(rect, img);
 }
 
-QPixmap TintedIconEngine::pixmap(const QSize& size, QIcon::Mode mode, QIcon::State)
+QPixmap TintedIconEngine::pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state)
 {
-    const QImage img = cachedTinted(name_, size, 1.0, mode);
+    const QImage img = cachedTinted(name_, size, 1.0, mode, state);
     return QPixmap::fromImage(img);
 }
 

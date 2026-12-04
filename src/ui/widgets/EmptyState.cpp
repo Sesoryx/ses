@@ -1,6 +1,7 @@
 #include "ui/widgets/EmptyState.h"
 
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QFrame>
@@ -17,13 +18,14 @@ EmptyState::EmptyState(QWidget* parent)
     auto* frame = new QFrame(this);
     frame->setObjectName(QStringLiteral("EmptyState"));
     auto* fl = new QVBoxLayout(frame);
-    fl->setContentsMargins(36, 28, 36, 28);
-    fl->setSpacing(10);
+    fl->setContentsMargins(metrics::space(7), metrics::space(5), metrics::space(7),
+                           metrics::space(5));
+    fl->setSpacing(metrics::space(3));
 
     auto* icon = new QLabel(frame);
     icon->setObjectName(QStringLiteral("EmptyStateIcon"));
     const auto refreshIcon = [icon] {
-        icon->setPixmap(sesIcon(QStringLiteral("wave")).pixmap(40, 40));
+        icon->setPixmap(sesIcon(QStringLiteral("wave")).pixmap(44, 44));
     };
     refreshIcon();
     connect(ThemeManager::instance(), &ThemeManager::themeChanged, icon, refreshIcon);
@@ -31,11 +33,8 @@ EmptyState::EmptyState(QWidget* parent)
     fl->addWidget(icon);
 
     auto* title = new QLabel(QStringLiteral("Drop audio here"), frame);
-    title->setProperty("role", QStringLiteral("title"));
+    title->setProperty("role", QStringLiteral("display"));
     title->setAlignment(Qt::AlignCenter);
-    QFont tf = title->font();
-    tf.setPixelSize(17);
-    title->setFont(tf);
     fl->addWidget(title);
 
     auto* sub = new QLabel(QStringLiteral("Bring in a WAV to get started. Your original audio stays untouched.\nPlayback is currently in preview mode."), frame);
@@ -45,9 +44,10 @@ EmptyState::EmptyState(QWidget* parent)
     fl->addWidget(sub);
 
     auto* btns = new QHBoxLayout;
-    btns->setSpacing(8);
+    btns->setSpacing(metrics::space(2));
     auto* import = new QPushButton(sesIcon(QStringLiteral("import")), QStringLiteral(" Choose a WAV file"), frame);
     import->setProperty("variant", QStringLiteral("primary"));
+    import->setIconSize(QSize(16, 16));
     connect(import, &QPushButton::clicked, this, &EmptyState::importRequested);
     btns->addStretch(1);
     btns->addWidget(import);
@@ -57,7 +57,8 @@ EmptyState::EmptyState(QWidget* parent)
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(frame);
-    setFixedSize(frame->sizeHint().expandedTo(QSize(420, 200)));
+    // Natural size; MainWindow clamps to the viewport so it stays responsive.
+    resize(frame->sizeHint().expandedTo(QSize(480, 260)));
 }
 
 void EmptyState::setRecentAvailable(bool available)

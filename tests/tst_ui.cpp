@@ -17,6 +17,10 @@
 #include <QContextMenuEvent>
 #include <QFile>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
@@ -153,6 +157,36 @@ private slots:
                  tm->color(QStringLiteral("textSecondary")).name());
     }
 
+    void tokenSchema()
+    {
+        // Both themes must define exactly the same token keys; every @token
+        // referenced by the QSS template must resolve in both (no magenta
+        // fallback, no per-theme schema drift).
+        QFile darkFile(QStringLiteral(":/theme/tokens.dark.json"));
+        QVERIFY(darkFile.open(QIODevice::ReadOnly));
+        const QStringList darkKeys = QJsonDocument::fromJson(darkFile.readAll()).object().keys();
+        QFile lightFile(QStringLiteral(":/theme/tokens.light.json"));
+        QVERIFY(lightFile.open(QIODevice::ReadOnly));
+        const QStringList lightKeys = QJsonDocument::fromJson(lightFile.readAll()).object().keys();
+        QStringList d = darkKeys, l = lightKeys;
+        d.sort(); l.sort();
+        QCOMPARE(d, l);
+
+        QFile tf(QStringLiteral(":/theme/app.qss.template"));
+        QVERIFY(tf.open(QIODevice::ReadOnly));
+        const QString qss = QString::fromUtf8(tf.readAll());
+        static const QRegularExpression re(QStringLiteral("@([A-Za-z0-9_]+)"));
+        QSet<QString> referenced;
+        auto it = re.globalMatch(qss);
+        while (it.hasNext())
+            referenced.insert(it.next().captured(1));
+        QVERIFY(!referenced.isEmpty());
+        for (const QString& key : referenced) {
+            QVERIFY2(darkKeys.contains(key), qPrintable("dark missing " + key));
+            QVERIFY2(lightKeys.contains(key), qPrintable("light missing " + key));
+        }
+    }
+
     void tokenContrast()
     {
         ThemeManager* tm = ThemeManager::instance();
@@ -168,6 +202,14 @@ private slots:
             QVERIFY2(ThemeManager::contrastRatio(secondary, bg) >= 4.5, qPrintable(mode + " secondary/bg"));
             QVERIFY2(ThemeManager::contrastRatio(secondary, panel) >= 4.5, qPrintable(mode + " secondary/panel"));
             QVERIFY2(ThemeManager::contrastRatio(accentText, accent) >= 4.5, qPrintable(mode + " accentText/accent"));
+            // Non-text contrast (WCAG 1.4.11): interactive control boundaries.
+            const QColor borderControl = tm->color(QStringLiteral("borderControl"));
+            const QColor bgAlt = tm->color(QStringLiteral("bgAlt"));
+            QVERIFY2(ThemeManager::contrastRatio(borderControl, bg) >= 3.0, qPrintable(mode + " borderControl/bg"));
+            QVERIFY2(ThemeManager::contrastRatio(borderControl, panel) >= 3.0, qPrintable(mode + " borderControl/panel"));
+            QVERIFY2(ThemeManager::contrastRatio(borderControl, bgAlt) >= 3.0, qPrintable(mode + " borderControl/bgAlt"));
+            QVERIFY2(ThemeManager::contrastRatio(accent, bg) >= 3.0, qPrintable(mode + " accent/bg"));
+            QVERIFY2(ThemeManager::contrastRatio(accent, panel) >= 3.0, qPrintable(mode + " accent/panel"));
         }
     }
 

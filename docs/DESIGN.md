@@ -778,13 +778,13 @@ assets/theme/tokens.light.json ┘        │
                                         └─► IconTint (SVG recolor)
 ```
 
-- Tokens: `bg`, `bgAlt`, `panel`, `border`, `text`, `textSecondary`, `accent`, `accentText`, `danger`, `warning`, `ok`, `waveform`, `waveformPeak`, `clipFill`, `automation`, `selection`, radii, spacing, font sizes. **Secondary text is derived from a contrast-checked role, never `QPalette::Mid`** (the user's documented readability rule).
+- Tokens: `bg`, `bgAlt`, `panel`, `panelAlt`, `border`, `borderStrong`, `borderControl`, `text`, `textSecondary`, `textTertiary`, `accent`, `accentHover`, `accentText`, `danger`, `warning`, `ok`, `waveform`, `waveformPeak`, `clipFill`, `clipFillAlt`, `automation`, `selection`, `playhead`, `ruler`, `grid`, `radiusSmall`, `radius`, `radiusLarge`, `radiusPill`, `space1`…`space7` (4px scale), `fontMicro`, `fontSmall`, `fontBase`, `fontTitle`, `fontDisplay`, `controlHeight`, `controlHeightSmall`. **Secondary text is derived from a contrast-checked role, never `QPalette::Mid`** (the user's documented readability rule). `borderControl` (WCAG 1.4.11 non-text contrast ≥ 3:1 vs every surface; backed by `QPalette::Accent` → `palette(accent)`) borders interactive controls; `border`/`borderStrong` are decorative hairlines. C++ layout reads the same scale via `ses::ui::metrics` (`Metrics.h`). Contrast (≥ 4.5:1 text / ≥ 3:1 non-text, both themes) is gated in `tests/tst_ui.cpp`.
 - `ThemeManager::apply(mode)` builds the QSS by substituting tokens into `assets/theme/app.qss.template`, sets `qApp->setStyleSheet`, updates `QPalette`, repaints the timeline, re-tints icons. **One shared apply path** for startup, toggle, and system-change, with memoization to skip redundant re-applies (matches the user's convention).
 - Styling uses **object names + dynamic properties**, not per-widget stylesheets:
   ```css
   QWidget#MainWindow { background: @bg; }
   QFrame#Panel { background: @panel; border: 1px solid @border; border-radius: @radius; }
-  QPushButton { background: @bgAlt; color: @text; border: 1px solid @border; padding: 6px 12px; }
+  QPushButton { background: @bgAlt; color: @text; border: 1px solid @borderControl; padding: @space2 @space4; }
   QPushButton:hover { border-color: @accent; }
   QPushButton[variant="primary"] { background: @accent; color: @accentText; }
   QSlider#abFader::groove { height: 4px; background: @border; }

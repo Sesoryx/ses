@@ -3,6 +3,7 @@
 #include "core/commands/Commands.h"
 #include "ui/mixer/MixerPanel.h"
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 
 #include <QEvent>
 #include <QFrame>
@@ -80,17 +81,19 @@ void TrackHeaders::rebuild()
         row->setObjectName(QStringLiteral("TrackRow"));
         row->setFixedHeight(trackH_);
         auto* hl = new QHBoxLayout(row);
-        hl->setContentsMargins(10, 6, 8, 6);
-        hl->setSpacing(5);
+        const int padY = metrics::space(2);
+        hl->setContentsMargins(metrics::space(3), padY, metrics::space(2), padY);
+        hl->setSpacing(metrics::space(1));
 
         auto* dot = new QWidget(row);
-        dot->setFixedSize(10, 10);
+        dot->setFixedSize(3, trackH_ - padY * 2);
         QPalette pal = dot->palette();
         pal.setColor(QPalette::Window, QColor(t.color));
         dot->setPalette(pal);
         dot->setAutoFillBackground(true);
 
         auto* name = new QLabel(t.name, row);
+        name->setObjectName(QStringLiteral("TrackName"));
         name->setProperty("trackId", t.id);
         name->installEventFilter(this);
         name->setToolTip(t.name + QStringLiteral(" — double-click to rename"));
@@ -103,6 +106,7 @@ void TrackHeaders::rebuild()
         mute->setText(QStringLiteral("M"));
         mute->setCheckable(true);
         mute->setChecked(t.mute);
+        mute->setMinimumSize(22, 22);
         mute->setToolTip(QStringLiteral("Mute (M)"));
         connect(mute, &QToolButton::toggled, this, [this, id = t.id](bool on) {
             model_->push(new core::SetTrackParamCommand(model_, id, core::TrackField::Mute, on));
@@ -114,6 +118,7 @@ void TrackHeaders::rebuild()
         solo->setText(QStringLiteral("S"));
         solo->setCheckable(true);
         solo->setChecked(t.solo);
+        solo->setMinimumSize(22, 22);
         solo->setToolTip(QStringLiteral("Solo (Shift+S)"));
         connect(solo, &QToolButton::toggled, this, [this, id = t.id](bool on) {
             model_->push(new core::SetTrackParamCommand(model_, id, core::TrackField::Solo, on));
@@ -121,6 +126,7 @@ void TrackHeaders::rebuild()
 
         auto* chip = new QToolButton(row);
         chip->setProperty("variant", QStringLiteral("chip"));
+        chip->setMinimumWidth(28);
         chip->setToolTip(QStringLiteral("A/B routing — click to cycle"));
         connect(chip, &QToolButton::clicked, this, [this, id = t.id] {
             const core::Track* t = model_->project().trackById(id);
@@ -141,6 +147,7 @@ void TrackHeaders::rebuild()
 
     auto* add = new QToolButton(container_);
     add->setIcon(sesIcon(QStringLiteral("plus")));
+    add->setIconSize(QSize(14, 14));
     add->setText(QStringLiteral(" Add track"));
     add->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     add->setToolTip(QStringLiteral("Add track (Ctrl+Shift+N)"));

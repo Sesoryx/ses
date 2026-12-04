@@ -1,6 +1,7 @@
 #include "ui/mixer/MixerPanel.h"
 
 #include "core/commands/Commands.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QFrame>
@@ -35,7 +36,7 @@ QString dbLabel(double gain)
 LevelMeter::LevelMeter(QWidget* parent)
     : QWidget(parent)
 {
-    setFixedWidth(8);
+    setFixedWidth(6);
     setMinimumHeight(90);
     decay_.setInterval(33); // falls between 30 Hz telemetry updates
     connect(&decay_, &QTimer::timeout, this, &LevelMeter::decayTick);
@@ -102,15 +103,17 @@ void LevelMeter::decayTick()
 void LevelMeter::paintEvent(QPaintEvent*)
 {
     QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
     ThemeManager* th = ThemeManager::instance();
-    p.fillRect(rect(), th->color(QStringLiteral("bgAlt")));
-    p.setPen(th->color(QStringLiteral("border")));
-    p.drawRect(rect().adjusted(0, 0, -1, -1));
+    const int r = metrics::radiusSmall() / 2;
+    p.setPen(QPen(th->color(QStringLiteral("border")), 1));
+    p.setBrush(th->color(QStringLiteral("bgAlt")));
+    p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), r, r);
     if (!metering_) {
         // Idle groove: no fake signal.
-        p.setPen(th->color(QStringLiteral("textSecondary")));
+        p.setPen(th->color(QStringLiteral("textTertiary")));
         QFont f = font();
-        f.setPixelSize(8);
+        f.setPixelSize(metrics::fontMicro());
         p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter, QStringLiteral("–"));
         return;
@@ -120,14 +123,17 @@ void LevelMeter::paintEvent(QPaintEvent*)
         const double db = 20.0 * std::log10(std::max(1e-6, std::min(linear, 4.0)));
         return std::clamp((db + 60.0) / 60.0, 0.0, 1.0);
     };
-    const QRectF inner(rect().adjusted(1, 1, -1, -1));
+    const QRectF inner = QRectF(rect()).adjusted(2, 2, -2, -2);
     const double lv = norm(level_);
     if (lv > 0.0) {
         QRectF bar = inner;
         bar.setTop(inner.bottom() - lv * inner.height());
-        p.fillRect(bar, level_ >= 1.0    ? QColor(220, 60, 50)
-                        : level_ >= 0.5 ? QColor(230, 180, 40)
-                                        : th->color(QStringLiteral("accent")));
+        const QColor fill = level_ >= 1.0    ? th->color(QStringLiteral("danger"))
+                            : level_ >= 0.5  ? th->color(QStringLiteral("warning"))
+                                             : th->color(QStringLiteral("accent"));
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawRoundedRect(bar, 1.5, 1.5);
     }
     const double hv = norm(hold_);
     if (hv > 0.0) {
@@ -144,7 +150,8 @@ void LevelMeter::paintEvent(QPaintEvent*)
                    th->color(QStringLiteral("textSecondary")));
     }
     if (clip_)
-        p.fillRect(QRectF(inner.left(), inner.top(), inner.width(), 2.0), QColor(220, 60, 50));
+        p.fillRect(QRectF(inner.left(), inner.top(), inner.width(), 2.0),
+                   th->color(QStringLiteral("danger")));
 }
 
 MixerPanel::MixerPanel(core::ProjectModel* model, QWidget* parent)
@@ -155,11 +162,12 @@ MixerPanel::MixerPanel(core::ProjectModel* model, QWidget* parent)
     auto* scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
     scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setFixedHeight(210);
+    scroll->setFixedHeight(224);
     container_ = new QWidget(scroll);
     layout_ = new QHBoxLayout(container_);
-    layout_->setContentsMargins(8, 8, 8, 8);
-    layout_->setSpacing(8);
+    layout_->setContentsMargins(metrics::space(3), metrics::space(3), metrics::space(3),
+                                metrics::space(3));
+    layout_->setSpacing(metrics::space(3));
     scroll->setWidget(container_);
     outer->addWidget(scroll);
 
@@ -172,21 +180,23 @@ QWidget* MixerPanel::makeStrip(const core::Track& t)
 {
     auto* frame = new QFrame(container_);
     frame->setObjectName(QStringLiteral("Card"));
-    frame->setFixedWidth(96);
+    frame->setProperty("kind", QStringLiteral("mixer"));
+    frame->setFixedWidth(104);
     auto* vl = new QVBoxLayout(frame);
-    vl->setContentsMargins(8, 8, 8, 8);
-    vl->setSpacing(4);
+    vl->setContentsMargins(metrics::space(3), metrics::space(2), metrics::space(3),
+                           metrics::space(2));
+    vl->setSpacing(metrics::space(1));
 
     auto* name = new QLabel(t.name, frame);
     name->setAlignment(Qt::AlignCenter);
     name->setToolTip(t.name);
     QFont nf = name->font();
-    nf.setPixelSize(11);
+    nf.setPixelSize(metrics::fontSmall());
     nf.setBold(true);
     name->setFont(nf);
 
     auto* mid = new QHBoxLayout;
-    mid->setSpacing(6);
+    mid->setSpacing(metrics::space(2));
     auto* meter = new LevelMeter(frame);
     meter->setMeteringEnabled(meteringEnabled_);
     meter->setToolTip(QStringLiteral("Track peak (bar) and RMS (tick) — live engine telemetry"));
@@ -215,12 +225,13 @@ QWidget* MixerPanel::makeStrip(const core::Track& t)
     });
 
     auto* btns = new QHBoxLayout;
-    btns->setSpacing(3);
+    btns->setSpacing(metrics::space(1));
     auto* mute = new QToolButton(frame);
     mute->setProperty("variant", QStringLiteral("mini"));
     mute->setProperty("kind", QStringLiteral("mute"));
     mute->setText(QStringLiteral("M"));
     mute->setCheckable(true);
+    mute->setMinimumSize(24, 24);
     connect(mute, &QToolButton::toggled, this, [this, id = t.id](bool on) {
         model_->push(new core::SetTrackParamCommand(model_, id, core::TrackField::Mute, on));
     });
@@ -229,6 +240,7 @@ QWidget* MixerPanel::makeStrip(const core::Track& t)
     solo->setProperty("kind", QStringLiteral("solo"));
     solo->setText(QStringLiteral("S"));
     solo->setCheckable(true);
+    solo->setMinimumSize(24, 24);
     connect(solo, &QToolButton::toggled, this, [this, id = t.id](bool on) {
         model_->push(new core::SetTrackParamCommand(model_, id, core::TrackField::Solo, on));
     });
@@ -260,20 +272,22 @@ QWidget* MixerPanel::makeMasterStrip()
 {
     auto* frame = new QFrame(container_);
     frame->setObjectName(QStringLiteral("Card"));
-    frame->setFixedWidth(96);
+    frame->setProperty("kind", QStringLiteral("master"));
+    frame->setFixedWidth(104);
     auto* vl = new QVBoxLayout(frame);
-    vl->setContentsMargins(8, 8, 8, 8);
-    vl->setSpacing(4);
+    vl->setContentsMargins(metrics::space(3), metrics::space(2), metrics::space(3),
+                           metrics::space(2));
+    vl->setSpacing(metrics::space(1));
 
     auto* name = new QLabel(QStringLiteral("MASTER"), frame);
     name->setAlignment(Qt::AlignCenter);
     QFont nf = name->font();
-    nf.setPixelSize(11);
+    nf.setPixelSize(metrics::fontSmall());
     nf.setBold(true);
     name->setFont(nf);
 
     auto* mid = new QHBoxLayout;
-    mid->setSpacing(6);
+    mid->setSpacing(metrics::space(2));
     masterMeter_ = new LevelMeter(frame);
     masterMeter_->setMeteringEnabled(meteringEnabled_); // synced by setMeteringEnabled()
     masterMeter_->setToolTip(QStringLiteral("Master meter — activates with the audio engine"));

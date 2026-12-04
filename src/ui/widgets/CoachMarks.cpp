@@ -2,6 +2,7 @@
 
 #include "core/persistence/Settings.h"
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 
 #include <QHBoxLayout>
 #include <QLabel>
@@ -14,10 +15,11 @@ CoachMarks::CoachMarks(core::Settings* settings, QWidget* parent)
     : QWidget(parent), settings_(settings)
 {
     auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(10, 2, 8, 0);
+    outer->setContentsMargins(metrics::space(4), metrics::space(1), metrics::space(4),
+                              metrics::space(1));
     outer->setSpacing(0);
     auto* row = new QHBoxLayout;
-    row->setSpacing(8);
+    row->setSpacing(metrics::space(2));
     outer->addLayout(row);
 
     const struct Tip { const char* id; const char* text; } tips[] = {

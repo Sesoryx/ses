@@ -2,6 +2,7 @@
 
 #include "core/persistence/SnapshotJournal.h"
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 
 #include <QDateTime>
 #include <QHBoxLayout>
@@ -18,21 +19,25 @@ HistoryPanel::HistoryPanel(core::ProjectModel* model, QWidget* parent)
     : QWidget(parent)
 {
     auto* vl = new QVBoxLayout(this);
-    vl->setContentsMargins(8, 8, 8, 8);
-    vl->setSpacing(6);
+    vl->setContentsMargins(metrics::space(4), metrics::space(4), metrics::space(4),
+                           metrics::space(4));
+    vl->setSpacing(metrics::space(3));
 
     auto* bar = new QHBoxLayout;
-    bar->setSpacing(4);
+    bar->setSpacing(metrics::space(2));
     auto* undo = new QToolButton(this);
     undo->setIcon(sesIcon(QStringLiteral("undo")));
+    undo->setIconSize(QSize(18, 18));
     undo->setToolTip(QStringLiteral("Undo (Ctrl+Z)"));
     connect(undo, &QToolButton::clicked, &model->undoStack(), &QUndoStack::undo);
     auto* redo = new QToolButton(this);
     redo->setIcon(sesIcon(QStringLiteral("redo")));
+    redo->setIconSize(QSize(18, 18));
     redo->setToolTip(QStringLiteral("Redo (Ctrl+Shift+Z)"));
     connect(redo, &QToolButton::clicked, &model->undoStack(), &QUndoStack::redo);
     auto* clear = new QToolButton(this);
     clear->setIcon(sesIcon(QStringLiteral("close")));
+    clear->setIconSize(QSize(16, 16));
     clear->setToolTip(QStringLiteral("Clear history (guarded)"));
     connect(clear, &QToolButton::clicked, this, [this, model] {
         if (QMessageBox::question(this, QStringLiteral("Clear history"),
@@ -60,7 +65,7 @@ HistoryPanel::HistoryPanel(core::ProjectModel* model, QWidget* parent)
 
     snapshots_ = new QListWidget(this);
     snapshots_->setAlternatingRowColors(true);
-    snapshots_->setMaximumHeight(170);
+    snapshots_->setMaximumHeight(180);
     snapshots_->setToolTip(QStringLiteral("Content-addressed journal. Double-click a snapshot to restore it as one undoable step."));
     connect(snapshots_, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
         if (item == nullptr || journal_ == nullptr)

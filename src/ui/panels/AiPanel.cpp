@@ -3,6 +3,7 @@
 #include "inference/Catalog.h"
 #include "inference/abi/Runtime.h"
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QFrame>
@@ -23,12 +24,15 @@ QFrame* entryCard(const ses::inference::CatalogEntry& e, QWidget* parent)
     card->setObjectName(QStringLiteral("Card"));
     card->setProperty("status", QStringLiteral("pending"));
     auto* vl = new QVBoxLayout(card);
-    vl->setContentsMargins(12, 10, 12, 10);
-    vl->setSpacing(4);
+    vl->setContentsMargins(metrics::space(4), metrics::space(3), metrics::space(4),
+                           metrics::space(3));
+    vl->setSpacing(metrics::space(2));
 
     auto* top = new QHBoxLayout;
+    top->setSpacing(metrics::space(2));
     auto* name = new QLabel(e.name, card);
     QFont nf = name->font();
+    nf.setPixelSize(metrics::fontBase());
     nf.setBold(true);
     name->setFont(nf);
     auto* params = new QLabel(e.params, card);
@@ -53,6 +57,7 @@ QFrame* entryCard(const ses::inference::CatalogEntry& e, QWidget* parent)
     }
 
     auto* bottom = new QHBoxLayout;
+    bottom->setSpacing(metrics::space(2));
     auto* state = new QLabel(e.bundled ? QStringLiteral("Ships with the app") : QStringLiteral("Not installed"), card);
     state->setProperty("role", QStringLiteral("secondary"));
     auto* run = new QPushButton(QStringLiteral("Run"), card);
@@ -79,8 +84,9 @@ AiPanel::AiPanel(core::ProjectModel* model, QWidget* parent)
     scroll->setFrameShape(QFrame::NoFrame);
     auto* body = new QWidget(scroll);
     auto* vl = new QVBoxLayout(body);
-    vl->setContentsMargins(10, 10, 10, 10);
-    vl->setSpacing(8);
+    vl->setContentsMargins(metrics::space(4), metrics::space(4), metrics::space(4),
+                           metrics::space(4));
+    vl->setSpacing(metrics::space(3));
 
     scope_ = new QLabel(QStringLiteral("Whole project · select clips to set scope"), body);
     scope_->setProperty("role", QStringLiteral("secondary"));
@@ -90,9 +96,12 @@ AiPanel::AiPanel(core::ProjectModel* model, QWidget* parent)
     auto* info = new QFrame(body);
     info->setObjectName(QStringLiteral("Card"));
     auto* il = new QVBoxLayout(info);
-    il->setContentsMargins(12, 10, 12, 10);
+    il->setContentsMargins(metrics::space(4), metrics::space(3), metrics::space(4),
+                           metrics::space(3));
+    il->setSpacing(metrics::space(1));
     auto* it = new QLabel(QStringLiteral("Private by design"), info);
     QFont tf = it->font();
+    tf.setPixelSize(metrics::fontBase());
     tf.setBold(true);
     it->setFont(tf);
     const ses::inference::abi::RuntimeInfo runtime =
@@ -128,11 +137,11 @@ AiPanel::AiPanel(core::ProjectModel* model, QWidget* parent)
     modelsToggle->setCheckable(true);
     auto* catalog = new QWidget(body);
     auto* catalogLayout = new QVBoxLayout(catalog);
-    catalogLayout->setContentsMargins(0, 4, 0, 0);
-    catalogLayout->setSpacing(8);
+    catalogLayout->setContentsMargins(0, metrics::space(1), 0, 0);
+    catalogLayout->setSpacing(metrics::space(3));
     const auto section = [&](const QString& title, std::initializer_list<ses::inference::Capability> caps) {
         auto* category = new QLabel(title, catalog);
-        category->setProperty("role", QStringLiteral("secondary"));
+        category->setProperty("role", QStringLiteral("tertiary"));
         catalogLayout->addWidget(category);
         for (const auto& e : ses::inference::catalog())
             for (auto c : caps)

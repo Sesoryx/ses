@@ -1,6 +1,7 @@
 #include "ui/panels/ModelManagerPanel.h"
 
 #include "inference/Catalog.h"
+#include "ui/theme/Metrics.h"
 
 #include <QFrame>
 #include <QHBoxLayout>
@@ -22,8 +23,9 @@ ModelManagerPanel::ModelManagerPanel(QWidget* parent)
     scroll->setFrameShape(QFrame::NoFrame);
     auto* body = new QWidget(scroll);
     auto* vl = new QVBoxLayout(body);
-    vl->setContentsMargins(10, 10, 10, 10);
-    vl->setSpacing(8);
+    vl->setContentsMargins(metrics::space(4), metrics::space(4), metrics::space(4),
+                           metrics::space(4));
+    vl->setSpacing(metrics::space(3));
 
     auto* title = new QLabel(QStringLiteral("Models"), body);
     title->setProperty("role", QStringLiteral("title"));
@@ -47,13 +49,15 @@ ModelManagerPanel::ModelManagerPanel(QWidget* parent)
         auto* card = new QFrame(body);
         card->setObjectName(QStringLiteral("Card"));
         auto* hl = new QHBoxLayout(card);
-        hl->setContentsMargins(12, 8, 12, 8);
-        hl->setSpacing(8);
+        hl->setContentsMargins(metrics::space(4), metrics::space(3), metrics::space(4),
+                               metrics::space(3));
+        hl->setSpacing(metrics::space(3));
 
         auto* text = new QVBoxLayout;
-        text->setSpacing(2);
+        text->setSpacing(metrics::space(1));
         auto* name = new QLabel(e.name, card);
         QFont nf = name->font();
+        nf.setPixelSize(metrics::fontBase());
         nf.setBold(true);
         name->setFont(nf);
         const QString modelId = e.packageId.isEmpty()

@@ -2,6 +2,8 @@
 
 #include "ui/shell/ExportDialog.h"
 
+#include "ui/theme/Metrics.h"
+
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -80,10 +82,16 @@ ExportDialog::ExportDialog(core::Project project, QVector<ExportRangeOption> ran
     setWindowTitle(QStringLiteral("Export"));
     setModal(true);
     auto* vl = new QVBoxLayout(this);
+    vl->setContentsMargins(metrics::space(5), metrics::space(5), metrics::space(5),
+                           metrics::space(5));
+    vl->setSpacing(metrics::space(4));
 
     // --- Range ---
     auto* rangeGroup = new QGroupBox(QStringLiteral("Range"), this);
     auto* rangeLayout = new QVBoxLayout(rangeGroup);
+    rangeLayout->setContentsMargins(metrics::space(3), metrics::space(4), metrics::space(3),
+                                    metrics::space(3));
+    rangeLayout->setSpacing(metrics::space(2));
     rangeBox_ = new QComboBox(rangeGroup);
     for (const ExportRangeOption& r : ranges_)
         rangeBox_->addItem(r.label);
@@ -104,6 +112,9 @@ ExportDialog::ExportDialog(core::Project project, QVector<ExportRangeOption> ran
     // --- Format ---
     auto* formatGroup = new QGroupBox(QStringLiteral("Format"), this);
     auto* formatLayout = new QVBoxLayout(formatGroup);
+    formatLayout->setContentsMargins(metrics::space(3), metrics::space(4), metrics::space(3),
+                                     metrics::space(3));
+    formatLayout->setSpacing(metrics::space(2));
     formatBox_ = new QComboBox(formatGroup);
     formatBox_->addItem(QStringLiteral("WAV"));
     formatBox_->addItem(QStringLiteral("FLAC"));
@@ -122,6 +133,9 @@ ExportDialog::ExportDialog(core::Project project, QVector<ExportRangeOption> ran
     // --- Destination ---
     auto* destGroup = new QGroupBox(QStringLiteral("Destination"), this);
     auto* destLayout = new QHBoxLayout(destGroup);
+    destLayout->setContentsMargins(metrics::space(3), metrics::space(4), metrics::space(3),
+                                   metrics::space(3));
+    destLayout->setSpacing(metrics::space(2));
     destEdit_ = new QLineEdit(destGroup);
     destEdit_->setPlaceholderText(QStringLiteral("Choose a destination file"));
     auto* browseButton = new QPushButton(QStringLiteral("Browse…"), destGroup);
@@ -160,6 +174,7 @@ ExportDialog::ExportDialog(core::Project project, QVector<ExportRangeOption> ran
     vl->addWidget(errorLabel_);
     progressLabel_ = new QLabel(QStringLiteral("Ready."), this);
     progressLabel_->setWordWrap(true);
+    progressLabel_->setProperty("role", QStringLiteral("secondary"));
     vl->addWidget(progressLabel_);
     progressBar_ = new QProgressBar(this);
     progressBar_->setRange(0, 1000);
@@ -168,9 +183,12 @@ ExportDialog::ExportDialog(core::Project project, QVector<ExportRangeOption> ran
 
     // --- Buttons ---
     auto* buttons = new QHBoxLayout();
+    buttons->setSpacing(metrics::space(2));
     startButton_ = new QPushButton(QStringLiteral("Export"), this);
+    startButton_->setProperty("variant", QStringLiteral("primary"));
     revealButton_ = new QPushButton(QStringLiteral("Reveal file"), this);
     closeButton_ = new QPushButton(QStringLiteral("Close"), this);
+    closeButton_->setProperty("variant", QStringLiteral("ghost"));
     startButton_->setDefault(true);
     revealButton_->setEnabled(false);
     buttons->addWidget(startButton_);

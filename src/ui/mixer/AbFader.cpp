@@ -1,6 +1,7 @@
 #include "ui/mixer/AbFader.h"
 
 #include "core/commands/Commands.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QMenu>
@@ -17,7 +18,7 @@ namespace ses::ui {
 AbFader::AbFader(QWidget* parent)
     : QWidget(parent)
 {
-    setMinimumSize(272, 34);
+    setMinimumSize(280, 36);
     setToolTip(QStringLiteral("A/B crossfader — A / B / \\ keys, center detent"));
 
     soloA_ = new QToolButton(this);
@@ -112,16 +113,16 @@ void AbFader::setValue(double v, bool animate)
 
 QRect AbFader::grooveRect() const
 {
-    return rect().adjusted(30, 0, -112, 0);
+    return rect().adjusted(32, 0, -120, 0);
 }
 
 void AbFader::layoutButtons()
 {
     const int h = height();
-    soloA_->setGeometry(0, (h - 22) / 2, 24, 22);
+    soloA_->setGeometry(0, (h - 22) / 2, 26, 22);
     const QRect g = grooveRect();
-    soloB_->setGeometry(g.right() + 5, (h - 22) / 2, 24, 22);
-    modeBtn_->setGeometry(g.right() + 33, (h - 22) / 2, 52, 22);
+    soloB_->setGeometry(g.right() + 6, (h - 22) / 2, 26, 22);
+    modeBtn_->setGeometry(g.right() + 38, (h - 22) / 2, 54, 22);
     moreBtn_->setGeometry(width() - 24, (h - 22) / 2, 20, 22);
 }
 
@@ -138,29 +139,31 @@ void AbFader::paintEvent(QPaintEvent*)
     const QRect g = grooveRect();
     const int cy = g.center().y();
 
-    // Groove with A/B tinted halves.
+    // Inset groove with an accent-filled travel.
     p.setPen(Qt::NoPen);
     p.setBrush(th->color(QStringLiteral("border")));
-    p.drawRoundedRect(QRect(g.left(), cy - 2, g.width(), 4), 2, 2);
+    p.drawRoundedRect(QRectF(g.left(), cy - 3, g.width(), 6), 3, 3);
     const int hx = g.left() + int(value_ * g.width());
-    p.setBrush(QColor(th->color(QStringLiteral("accent"))));
-    p.drawRoundedRect(QRect(g.left(), cy - 2, hx - g.left(), 4), 2, 2);
+    if (hx > g.left()) {
+        p.setBrush(th->color(QStringLiteral("accent")));
+        p.drawRoundedRect(QRectF(g.left(), cy - 3, hx - g.left(), 6), 3, 3);
+    }
 
     // Center detent tick.
-    p.setPen(QPen(th->color(QStringLiteral("textSecondary")), 1));
+    p.setPen(QPen(th->color(QStringLiteral("borderStrong")), 1));
     const int cx = g.left() + g.width() / 2;
-    p.drawLine(cx, cy - 7, cx, cy + 7);
+    p.drawLine(cx, cy - 8, cx, cy + 8);
 
-    // Handle.
-    p.setPen(QPen(th->color(QStringLiteral("border")), 1));
+    // Handle: a quiet accent disc with a surface ring.
+    p.setPen(QPen(th->color(QStringLiteral("panel")), 2));
     p.setBrush(th->color(QStringLiteral("accent")));
-    p.drawEllipse(QPointF(hx, cy), 8, 8);
+    p.drawEllipse(QPointF(hx, cy), 9, 9);
     p.setPen(th->color(QStringLiteral("accentText")));
     QFont f = font();
-    f.setPixelSize(8);
+    f.setPixelSize(metrics::fontMicro());
     f.setBold(true);
     p.setFont(f);
-    p.drawText(QRect(hx - 8, cy - 8, 16, 16), Qt::AlignCenter,
+    p.drawText(QRect(hx - 9, cy - 9, 18, 18), Qt::AlignCenter,
                value_ < 0.34 ? QStringLiteral("A") : (value_ > 0.66 ? QStringLiteral("B") : QStringLiteral("·")));
 }
 

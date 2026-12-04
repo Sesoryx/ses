@@ -26,6 +26,9 @@ public:
     QColor color(const QString& token) const;
     QString token(const QString& key) const;
     QStringList tokenKeys() const;
+    // Pixel metrics (spacing, radii, type sizes) read from the same token
+    // source so laid-out and painted surfaces share one scale.
+    int pixels(const QString& key, int fallback = 0) const;
 
     // Bumped on every applied theme change; icon caches key on it.
     int generation() const { return generation_; }

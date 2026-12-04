@@ -23,7 +23,7 @@ enum class Tool { Select, Razor, Fade, Automation };
 class TimelineWidget : public QAbstractScrollArea {
     Q_OBJECT
 public:
-    static constexpr int kRulerHeight = 30;
+    static constexpr int kRulerHeight = 32;
 
     TimelineWidget(core::ProjectModel* model, Transport* transport, QWidget* parent = nullptr);
 

@@ -14,6 +14,7 @@
 #include "ui/shell/ExportDialog.h"
 #include "ui/shell/Transport.h"
 #include "ui/theme/Icons.h"
+#include "ui/theme/Metrics.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/timeline/TimelineWidget.h"
 #include "ui/timeline/TrackHeaders.h"
@@ -42,6 +43,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSplitter>
 #include <QStatusBar>
@@ -78,9 +80,19 @@ QToolButton* toolButton(const QString& icon, const QString& tip, QWidget* parent
 {
     auto* b = new QToolButton(parent);
     b->setIcon(sesIcon(icon));
+    b->setIconSize(QSize(18, 18));
     b->setToolTip(tip);
     b->setFocusPolicy(Qt::ClickFocus);
     return b;
+}
+
+QFrame* divider(QWidget* parent, int height)
+{
+    auto* line = new QFrame(parent);
+    line->setObjectName(QStringLiteral("Divider"));
+    line->setFixedWidth(1);
+    line->setFixedHeight(height);
+    return line;
 }
 
 } // namespace
@@ -93,6 +105,7 @@ MainWindow::MainWindow(QWidget* parent)
     setObjectName(QStringLiteral("MainWindow"));
     decodeThreads_.setMaxThreadCount(2); // DESIGN §3: two decode workers total
     resize(1280, 800);
+    setMinimumSize(1000, 620);
     setAcceptDrops(true);
 
     settings_ = core::Settings::load();
@@ -119,18 +132,19 @@ MainWindow::MainWindow(QWidget* parent)
     recoveryBar_ = new QFrame(central);
     recoveryBar_->setObjectName(QStringLiteral("RecoveryBar"));
     auto* rh = new QHBoxLayout(recoveryBar_);
-    rh->setContentsMargins(10, 4, 10, 4);
-    rh->setSpacing(8);
+    rh->setContentsMargins(metrics::space(4), metrics::space(2), metrics::space(4),
+                           metrics::space(2));
+    rh->setSpacing(metrics::space(2));
     recoveryLabel_ = new QLabel(recoveryBar_);
     recoveryLabel_->setProperty("role", QStringLiteral("secondary"));
     recoveryLabel_->setWordWrap(true);
-    auto* restoreBtn = new QToolButton(recoveryBar_);
-    restoreBtn->setText(QStringLiteral("Restore"));
+    auto* restoreBtn = new QPushButton(QStringLiteral("Restore"), recoveryBar_);
+    restoreBtn->setProperty("variant", QStringLiteral("primary"));
     restoreBtn->setFocusPolicy(Qt::ClickFocus);
-    auto* dismissBtn = new QToolButton(recoveryBar_);
-    dismissBtn->setText(QStringLiteral("Dismiss"));
+    auto* dismissBtn = new QPushButton(QStringLiteral("Dismiss"), recoveryBar_);
+    dismissBtn->setProperty("variant", QStringLiteral("ghost"));
     dismissBtn->setFocusPolicy(Qt::ClickFocus);
-    connect(restoreBtn, &QToolButton::clicked, this, [this] {
+    connect(restoreBtn, &QPushButton::clicked, this, [this] {
         if (!session_ || editingLocked_)
             return;
         const core::RecoveryInfo info = session_->recovery();
@@ -151,7 +165,7 @@ MainWindow::MainWindow(QWidget* parent)
         recoveryBar_->hide();
         toast_->show(QStringLiteral("Recovered the newest snapshot — Ctrl+Z to step back."));
     });
-    connect(dismissBtn, &QToolButton::clicked, this, [this] { recoveryBar_->hide(); });
+    connect(dismissBtn, &QPushButton::clicked, this, [this] { recoveryBar_->hide(); });
     rh->addWidget(recoveryLabel_, 1);
     rh->addWidget(restoreBtn);
     rh->addWidget(dismissBtn);
@@ -188,12 +202,19 @@ void MainWindow::buildTransportBar(QWidget* central)
 {
     auto* bar = new QFrame(central);
     bar->setObjectName(QStringLiteral("TransportBar"));
-    bar->setFixedHeight(56);
+    bar->setFixedHeight(60);
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(10, 6, 10, 6);
-    hl->setSpacing(6);
+    hl->setContentsMargins(metrics::space(4), metrics::space(2), metrics::space(4),
+                           metrics::space(2));
+    hl->setSpacing(metrics::space(2));
+
+    auto* wordmark = new QLabel(QStringLiteral("ses"), bar);
+    wordmark->setObjectName(QStringLiteral("Wordmark"));
+    wordmark->setToolTip(QStringLiteral("ses — local-first audio workstation"));
+    wordmark->setContentsMargins(0, 0, metrics::space(2), 0);
 
     playBtn_ = toolButton(QStringLiteral("play"), QStringLiteral("Play / stop (Space)"), bar);
+    playBtn_->setIconSize(QSize(20, 20));
     playBtn_->setProperty("variant", QStringLiteral("transport"));
     playBtn_->setCheckable(true);
     connect(playBtn_, &QToolButton::toggled, this, [this](bool on) {
@@ -210,14 +231,14 @@ void MainWindow::buildTransportBar(QWidget* central)
     loopBtn_->setCheckable(true);
     connect(loopBtn_, &QToolButton::toggled, transport_, &Transport::setLoop);
 
-    auto* sep = new QFrame(bar);
-    sep->setFrameShape(QFrame::VLine);
-    sep->setFixedHeight(26);
+    auto* sep = divider(bar, 28);
 
     timeDisplay_ = new QLabel(QStringLiteral("00:00:00.000 / 00:00:00.000"), bar);
     timeDisplay_->setObjectName(QStringLiteral("TimeDisplay"));
+    timeDisplay_->setMinimumWidth(210);
 
     abFader_ = new AbFader(bar);
+    abFader_->setMinimumSize(280, 36);
     abFader_->setReducedMotion(settings_.reducedMotion);
     abFader_->setMode(model_.project().ab.mode);
 
@@ -231,6 +252,7 @@ void MainWindow::buildTransportBar(QWidget* central)
                               : QStringLiteral("CPU · engine"));
     engineBadge_->setToolTip(QStringLiteral("Audio engine: miniaudio device + RT mixer (P1). Without an output device the transport runs in labelled preview mode — no audio."));
 
+    hl->addWidget(wordmark);
     hl->addWidget(playBtn_);
     hl->addWidget(stopBtn);
     hl->addWidget(toStartBtn);
@@ -239,6 +261,7 @@ void MainWindow::buildTransportBar(QWidget* central)
     hl->addWidget(timeDisplay_);
     hl->addStretch(1);
     hl->addWidget(abFader_);
+    hl->addSpacing(metrics::space(1));
     hl->addWidget(themeBtn_);
     hl->addWidget(engineBadge_);
 
@@ -250,7 +273,11 @@ void MainWindow::buildTransportBar(QWidget* central)
 void MainWindow::buildEditor(QWidget* central)
 {
     mainSplit_ = new QSplitter(Qt::Horizontal, central);
+    mainSplit_->setChildrenCollapsible(false);
+    mainSplit_->setHandleWidth(1);
     editorSplit_ = new QSplitter(Qt::Vertical, mainSplit_);
+    editorSplit_->setChildrenCollapsible(false);
+    editorSplit_->setHandleWidth(1);
 
     auto* editorTop = new QWidget(editorSplit_);
     auto* ev = new QVBoxLayout(editorTop);
@@ -259,10 +286,11 @@ void MainWindow::buildEditor(QWidget* central)
 
     // Tool row.
     auto* toolRow = new QFrame(editorTop);
-    toolRow->setObjectName(QStringLiteral("TransportBar"));
+    toolRow->setObjectName(QStringLiteral("ToolRow"));
     auto* tl = new QHBoxLayout(toolRow);
-    tl->setContentsMargins(8, 4, 8, 4);
-    tl->setSpacing(4);
+    tl->setContentsMargins(metrics::space(3), metrics::space(1), metrics::space(3),
+                           metrics::space(1));
+    tl->setSpacing(metrics::space(1));
 
     toolGroup_ = new QActionGroup(this);
     toolGroup_->setExclusive(true);
@@ -280,6 +308,7 @@ void MainWindow::buildEditor(QWidget* central)
         addAction(act);
         auto* btn = new QToolButton(toolRow);
         btn->setDefaultAction(act);
+        btn->setIconSize(QSize(18, 18));
         btn->setFocusPolicy(Qt::ClickFocus);
         tl->addWidget(btn);
         connect(act, &QAction::triggered, this, [this, t = td.tool] { timeline_->setTool(t); });
@@ -287,10 +316,7 @@ void MainWindow::buildEditor(QWidget* central)
             act->setChecked(true);
     }
 
-    auto* sep = new QFrame(toolRow);
-    sep->setFrameShape(QFrame::VLine);
-    sep->setFixedHeight(20);
-    tl->addWidget(sep);
+    tl->addWidget(divider(toolRow, 20));
 
     auto* magnet = new QAction(sesIcon(QStringLiteral("magnet")), QStringLiteral("Magnetic snap (hold Ctrl to bypass)"), this);
     magnet->setCheckable(true);
@@ -298,6 +324,7 @@ void MainWindow::buildEditor(QWidget* central)
     addAction(magnet);
     auto* magnetBtn = new QToolButton(toolRow);
     magnetBtn->setDefaultAction(magnet);
+    magnetBtn->setIconSize(QSize(18, 18));
     tl->addWidget(magnetBtn);
     connect(magnet, &QAction::toggled, this, [this](bool on) {
         timeline_->setSnap(on);
@@ -347,6 +374,7 @@ void MainWindow::buildEditor(QWidget* central)
     ch->setSpacing(0);
     headers_ = new TrackHeaders(&model_, content);
     timeline_ = new TimelineWidget(&model_, transport_, content);
+    timeline_->setMinimumWidth(420);
     timeline_->setSnap(settings_.snap);
     timeline_->setMediaCache(&mediaCache_); // decoded peak LODs (P1 task 5)
     timeline_->setStreamingCache(&streamingCache_); // long-file scan peaks (P2 task 4)
@@ -368,9 +396,11 @@ void MainWindow::buildEditor(QWidget* central)
     editorSplit_->addWidget(editorTop);
     editorSplit_->addWidget(mixer_);
     editorSplit_->setStretchFactor(0, 1);
-    editorSplit_->setSizes({ 700, 190 });
+    editorSplit_->setStretchFactor(1, 0);
+    editorSplit_->setSizes({ 700, 224 });
 
     mainSplit_->addWidget(editorSplit_);
+    mainSplit_->setStretchFactor(0, 1);
     static_cast<QVBoxLayout*>(central->layout())->addWidget(mainSplit_, 1);
 }
 
@@ -389,15 +419,16 @@ void MainWindow::buildDock()
     dock_->addTab(ai_, sesIcon(QStringLiteral("sparkles")), QStringLiteral("AI"));
     dock_->addTab(history_, sesIcon(QStringLiteral("history")), QStringLiteral("History"));
     dock_->addTab(models_, sesIcon(QStringLiteral("cube")), QStringLiteral("Models"));
-    dock_->setMinimumWidth(300);
+    dock_->setMinimumWidth(320);
     dock_->setVisible(settings_.dockVisible);
     mainSplit_->addWidget(dock_);
-    mainSplit_->setStretchFactor(0, 1);
+    mainSplit_->setStretchFactor(1, 0);
     mainSplit_->setSizes({ 940, 340 });
 }
 
 void MainWindow::buildStatusBar()
 {
+    statusBar()->setSizeGripEnabled(false);
     auto* offline = new QLabel(QStringLiteral("● Offline — local only"), this);
     offline->setObjectName(QStringLiteral("Badge"));
     offline->setProperty("status", QStringLiteral("ok"));
@@ -817,14 +848,23 @@ void MainWindow::refreshTitle()
     setWindowTitle(QStringLiteral("%1%2 — ses").arg(model_.project().name, dirty ? QStringLiteral(" ●") : QString()));
 }
 
+namespace {
+constexpr int kEmptyStateWidth = 480;
+constexpr int kEmptyStateHeight = 260;
+} // namespace
+
 void MainWindow::positionEmptyState()
 {
     const bool empty = model_.project().clipCount() == 0;
     empty_->setVisible(empty);
     if (empty) {
         QWidget* vp = timeline_->viewport();
-        empty_->move(std::max(0, (vp->width() - empty_->width()) / 2),
-                     std::max(0, (vp->height() - empty_->height()) / 2));
+        // Clamp to the viewport so the card stays fully visible at any size.
+        const int w = std::min(kEmptyStateWidth, vp->width());
+        const int h = std::min(kEmptyStateHeight, vp->height());
+        empty_->resize(w, h);
+        empty_->move(std::max(0, (vp->width() - w) / 2),
+                     std::max(0, (vp->height() - h) / 2));
         empty_->raise();
     }
 }

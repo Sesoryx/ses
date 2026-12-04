@@ -1,5 +1,7 @@
 #include "ui/widgets/CheatSheet.h"
 
+#include "ui/theme/Metrics.h"
+
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QTableWidget>
@@ -13,15 +15,20 @@ CheatSheet::CheatSheet(QWidget* parent)
     : QDialog(parent)
 {
     setWindowTitle(QStringLiteral("Keyboard shortcuts"));
-    resize(520, 460);
+    resize(560, 500);
     auto* vl = new QVBoxLayout(this);
+    vl->setContentsMargins(metrics::space(4), metrics::space(4), metrics::space(4),
+                           metrics::space(4));
+    vl->setSpacing(metrics::space(3));
 
     auto* table = new QTableWidget(this);
     table->setColumnCount(3);
     table->setHorizontalHeaderLabels({ QStringLiteral("Group"), QStringLiteral("Keys"), QStringLiteral("Action") });
     table->verticalHeader()->hide();
+    table->verticalHeader()->setDefaultSectionSize(32);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
     table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
 
     const struct Row { const char* g; const char* k; const char* a; } rows[] = {
