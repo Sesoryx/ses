@@ -79,6 +79,7 @@ RenderPlan RenderPlanBuilder::build(const Project& project, bool* ok)
     plan.sampleRate = project.sampleRate > 0 ? project.sampleRate : 48000;
     plan.mix.structured = true; // the builder always emits the P4 mix graph
     bool valid = true;
+    plan.clips.reserve(project.clipCount());
 
     // Solo resolution: one soloed track silences every non-soloed track.
     plan.anySolo = std::any_of(project.tracks.begin(), project.tracks.end(),

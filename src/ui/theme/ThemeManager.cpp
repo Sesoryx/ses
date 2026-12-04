@@ -86,6 +86,7 @@ void ThemeManager::apply()
     resolvedDark_ = dark;
     applied_ = true;
     ++generation_;
+    colorCache_.clear();
 
     const QHash<QString, QString>& tokens = dark ? dark_ : light_;
 
@@ -184,8 +185,13 @@ void ThemeManager::apply()
 
 QColor ThemeManager::color(const QString& key) const
 {
+    const auto it = colorCache_.constFind(key);
+    if (it != colorCache_.constEnd())
+        return it.value();
     const auto& tokens = resolvedDark_ ? dark_ : light_;
-    return QColor(tokens.value(key, QStringLiteral("#ff00ff")));
+    const QColor c(tokens.value(key, QStringLiteral("#ff00ff")));
+    colorCache_.insert(key, c);
+    return c;
 }
 
 QString ThemeManager::token(const QString& key) const

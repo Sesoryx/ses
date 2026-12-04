@@ -293,14 +293,16 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
             for (int ch = 0; ch < 2; ++ch) {
                 const int s = band * 2 + ch;
                 float x1 = st.x1[s], x2 = st.x2[s], y1 = st.y1[s], y2 = st.y2[s];
+                float* p = interleaved + ch;
                 for (std::size_t i = 0; i < frames; ++i) {
-                    const float x = interleaved[i * 2 + std::size_t(ch)];
+                    const float x = *p;
                     const float y = c.b0 * x + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
                     x2 = x1;
                     x1 = x;
                     y2 = y1;
                     y1 = y;
-                    interleaved[i * 2 + std::size_t(ch)] = y;
+                    *p = y;
+                    p += 2;
                 }
                 st.x1[s] = x1;
                 st.x2[s] = x2;
@@ -315,17 +317,19 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
         // one-pole) *is* the gain smoother, so the applied gain never steps.
         float env = st.env;
         const float thr = spec.compThreshold;
+        float* p = interleaved;
         for (std::size_t i = 0; i < frames; ++i) {
-            float& l = interleaved[i * 2];
-            float& r = interleaved[i * 2 + 1];
+            const float l = p[0];
+            const float r = p[1];
             const float d = std::max(std::fabs(l), std::fabs(r));
             const float coef = d > env ? spec.compAtkCoef : spec.compRelCoef;
             env = d + (env - d) * coef;
             float g = spec.compMakeup;
             if (env > thr)
                 g *= std::pow(env / thr, spec.compSlope);
-            l *= g;
-            r *= g;
+            p[0] = l * g;
+            p[1] = r * g;
+            p += 2;
         }
         st.env = env;
         return;
@@ -336,9 +340,10 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
         float env = st.env;
         const float ceil = spec.limCeiling;
         const float knee = spec.limKnee;
+        float* p = interleaved;
         for (std::size_t i = 0; i < frames; ++i) {
-            float& l = interleaved[i * 2];
-            float& r = interleaved[i * 2 + 1];
+            const float l = p[0];
+            const float r = p[1];
             const float d = std::max(std::fabs(l), std::fabs(r));
             env = d > env ? d : d + (env - d) * spec.limRelCoef;
             if (env > knee) {
@@ -349,9 +354,10 @@ inline void processFx(const FxSpec& spec, FxState& st, float* interleaved, std::
                     const float u = (env - knee) / (ceil - knee);
                     g = 1.0f + u * u * (ceil / env - 1.0f);
                 }
-                l *= g;
-                r *= g;
+                p[0] = l * g;
+                p[1] = r * g;
             }
+            p += 2;
         }
         st.env = env;
         return;

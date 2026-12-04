@@ -47,6 +47,7 @@ private:
     bool styleSheetApplied_ = false;
     int generation_ = 0;
     QHash<QString, QString> dark_, light_;
+    mutable QHash<QString, QColor> colorCache_;
 };
 
 } // namespace ses::ui

@@ -12,8 +12,7 @@ std::shared_ptr<StreamingMedia> StreamingCache::insert(const QString& key,
     const auto it = entries_.constFind(key);
     if (it != entries_.constEnd())
         entry.pinned = it->pinned;
-    entries_.insert(key, std::move(entry));
-    return entries_[key].media;
+    return entries_.insert(key, std::move(entry)).value().media;
 }
 
 std::shared_ptr<StreamingMedia> StreamingCache::find(const QString& key)

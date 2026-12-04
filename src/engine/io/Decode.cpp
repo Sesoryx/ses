@@ -247,8 +247,9 @@ bool decodeFile(const QString& path, DecodedAudio& out, int targetRate)
     out.sampleRate = targetRate;
 
     using DecodeFn = bool (*)(const QString&, DecodedAudio&, int, core::PeakBuilder&);
-    const DecodeFn primary = decodeIsSndfileRoute(path) ? &decodeViaSndfile : &decodeViaMaDecoder;
-    const DecodeFn fallback = decodeIsSndfileRoute(path) ? &decodeViaMaDecoder : &decodeViaSndfile;
+    const bool sndfileRoute = decodeIsSndfileRoute(path);
+    const DecodeFn primary = sndfileRoute ? &decodeViaSndfile : &decodeViaMaDecoder;
+    const DecodeFn fallback = sndfileRoute ? &decodeViaMaDecoder : &decodeViaSndfile;
 
     core::PeakBuilder peaks;
     if (primary(path, out, targetRate, peaks)) {

@@ -561,25 +561,26 @@ int64_t TimelineWidget::snapSample(int64_t sample, const QString& excludeClip) c
 {
     const int64_t rate = model_->project().sampleRate;
     const int64_t threshold = int64_t(8.0 / pxPerSec_ * rate);
-    QVector<int64_t> targets{ 0, transport_->playhead() };
-    for (const auto& t : model_->project().tracks)
-        for (const auto& c : t.clips) {
-            if (c.id == excludeClip)
-                continue;
-            targets.append(c.timelineStart);
-            targets.append(c.end());
-        }
-    const double step = niceStepSec();
-    targets.append(int64_t(std::llround(sample / (step * rate)) * step * rate));
     int64_t best = sample;
     int64_t bestDist = threshold + 1;
-    for (int64_t t : targets) {
+    const auto consider = [&best, &bestDist, sample](int64_t t) {
         const int64_t d = std::abs(t - sample);
         if (d < bestDist) {
             bestDist = d;
             best = t;
         }
-    }
+    };
+    consider(0);
+    consider(transport_->playhead());
+    for (const auto& t : model_->project().tracks)
+        for (const auto& c : t.clips) {
+            if (c.id == excludeClip)
+                continue;
+            consider(c.timelineStart);
+            consider(c.end());
+        }
+    const double step = niceStepSec();
+    consider(int64_t(std::llround(sample / (step * rate)) * step * rate));
     return bestDist <= threshold ? best : sample;
 }
 
@@ -596,6 +597,7 @@ QVector<TimelineWidget::AutoStrip> TimelineWidget::automationStrips(int trackInd
     const Track& track = model_->project().tracks[trackIndex];
     constexpr int kStripH = 16;
     const int n = std::max<int>(1, track.automation.size());
+    strips.reserve(n);
     const int base = laneTop(trackIndex) + trackH_ - n * kStripH;
     for (int j = 0; j < n; ++j) {
         AutoStrip s;

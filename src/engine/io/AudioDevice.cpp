@@ -126,7 +126,8 @@ void AudioDevice::dataCallback(ma_device* dev, void* out, const void* /*in*/, ma
 
     const int64_t head = self->playhead_.load(std::memory_order_relaxed);
     float* dst = static_cast<float*>(out);
-    if (self->playing_.load(std::memory_order_relaxed)) {
+    const bool playing = self->playing_.load(std::memory_order_relaxed);
+    if (playing) {
         // P2: the published plan is the source of truth (renderProject reads
         // the slot). With no plan published the raw mixer views still render,
         // which keeps the P1 headless tests meaningful.
@@ -147,10 +148,12 @@ void AudioDevice::dataCallback(ma_device* dev, void* out, const void* /*in*/, ma
 
     // Master peak (simple scan; per-track peak/RMS arrives in P4):
     float peak = 0.0f;
-    for (ma_uint32 i = 0; i < frames * 2; ++i) {
-        const float a = std::abs(dst[i]);
-        if (a > peak)
-            peak = a;
+    if (playing) {
+        for (ma_uint32 i = 0; i < frames * 2; ++i) {
+            const float a = std::abs(dst[i]);
+            if (a > peak)
+                peak = a;
+        }
     }
     Telemetry t{head, peak, self->xruns_, self->underruns_};
     self->telemetry_.push(t); // dropped when full — telemetry loss is acceptable, blocking is not

@@ -53,13 +53,12 @@ QImage renderTinted(const QString& name, const QSize& size, qreal dpr, const QCo
         renderer->render(&p, QRectF(QPointF(0, 0), QSizeF(size)));
     }
     // Recolor opaque pixels, preserve alpha (works for stroke and fill SVGs).
-    const QRgb rgb = tint.rgb();
+    const QRgb rgb24 = tint.rgb() & 0x00FFFFFFu;
     for (int y = 0; y < img.height(); ++y) {
         auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
         for (int x = 0; x < img.width(); ++x) {
-            const int a = qAlpha(line[x]);
-            if (a > 0)
-                line[x] = qRgba(qRed(rgb), qGreen(rgb), qBlue(rgb), a);
+            if ((line[x] & 0xFF000000u) != 0)
+                line[x] = (line[x] & 0xFF000000u) | rgb24;
         }
     }
     return img;

@@ -146,8 +146,12 @@ bool MoveClipsCommand::mergeWith(const QUndoCommand* other)
     if (other->id() != Id)
         return false;
     const auto* o = static_cast<const MoveClipsCommand*>(other);
-    if (o->after_.keys() != after_.keys())
+    if (o->after_.size() != after_.size())
         return false;
+    for (auto a = after_.cbegin(), b = o->after_.cbegin(); a != after_.cend(); ++a, ++b) {
+        if (a.key() != b.key())
+            return false;
+    }
     after_ = o->after_; // keep original before_
     return true;
 }

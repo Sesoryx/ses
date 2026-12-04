@@ -319,10 +319,13 @@ void MixerPanel::refresh()
         s.solo->blockSignals(true);
         s.solo->setChecked(t.solo);
         s.solo->blockSignals(false);
-        s.chip->setText(t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting);
-        s.chip->setProperty("route", t.abRouting);
-        s.chip->style()->unpolish(s.chip);
-        s.chip->style()->polish(s.chip);
+        const QString chipText = t.abRouting == "both" ? QStringLiteral("AB") : t.abRouting;
+        if (s.chip->text() != chipText) {
+            s.chip->setText(chipText);
+            s.chip->setProperty("route", t.abRouting);
+            s.chip->style()->unpolish(s.chip);
+            s.chip->style()->polish(s.chip);
+        }
     }
 }
 

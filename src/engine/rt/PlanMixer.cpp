@@ -206,6 +206,49 @@ void PlanMixer::mixClipInto(const core::PlanClip& clip, long long playhead,
         rightPan = ap < 0.0f ? 1.0f + ap : 1.0f;
     };
 
+    if (clip.gainAutomation.isEmpty() && clip.panAutomation.isEmpty()
+        && clip.fadeIn.length <= 0 && clip.fadeOut.length <= 0) {
+        float leftPan = 1.0f, rightPan = 1.0f;
+        samplePan(0, leftPan, rightPan);
+        const float stageGain = gain * trackGain;
+        if (streaming) {
+            const int64_t want = clip.sourceOffset + static_cast<int64_t>(sourceOffset);
+            clip.stream->setWant(want);
+            std::size_t done = 0;
+            bool underran = false;
+            while (done < count) {
+                const std::size_t chunk = count - done < kStreamScratchFrames
+                                              ? count - done
+                                              : kStreamScratchFrames;
+                const std::size_t got = clip.stream->readFrames(
+                    want + static_cast<int64_t>(done), streamScratch_.data(), chunk);
+                if (got < chunk)
+                    underran = true;
+                const float* src = streamScratch_.data();
+                float* dst = dest + (outOffset + done) * 2;
+                for (std::size_t i = 0; i < chunk; ++i) {
+                    const float left = src[i * 2];
+                    const float right = src[i * 2 + 1];
+                    dst[i * 2] += (std::isfinite(left) ? left : 0.0f) * stageGain * leftPan;
+                    dst[i * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * stageGain * rightPan;
+                }
+                done += chunk;
+            }
+            if (underran)
+                underruns_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const float* src = clip.samples + (clip.sourceOffset + sourceOffset) * 2;
+            float* dst = dest + outOffset * 2;
+            for (std::size_t i = 0; i < count; ++i) {
+                const float left = src[i * 2];
+                const float right = src[i * 2 + 1];
+                dst[i * 2] += (std::isfinite(left) ? left : 0.0f) * stageGain * leftPan;
+                dst[i * 2 + 1] += (std::isfinite(right) ? right : 0.0f) * stageGain * rightPan;
+            }
+        }
+        return;
+    }
+
     if (streaming) {
         // Long-file path (P2 task 4): pull the block from the prefetch
         // ring. The requested absolute source is published first so the
@@ -343,7 +386,25 @@ void PlanMixer::renderChunk(const core::RenderPlan& plan, long long playhead,
     // parameter change (a rare popover action, not fader motion).
     const float rampStep = 1.0f / std::max(1.0f, 0.010f * float(plan.sampleRate));
     float x = abSmoothed_;
-    if (abMode_ == AbMode::Split) {
+    if (x == abTarget_) {
+        if (abMode_ == AbMode::Split) {
+            float gL = 1.0f, gR = 1.0f;
+            core::abSplitGains(x, gL, gR);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const float monoA = 0.5f * (busA[i * 2] + busA[i * 2 + 1]);
+                const float monoB = 0.5f * (busB[i * 2] + busB[i * 2 + 1]);
+                output[i * 2] = monoA * gL;
+                output[i * 2 + 1] = monoB * gR;
+            }
+        } else {
+            float gA = 1.0f, gB = 0.0f;
+            core::abCrossfadeGains(x, gA, gB);
+            for (std::size_t i = 0; i < frames; ++i) {
+                output[i * 2] = busA[i * 2] * gA + busB[i * 2] * gB;
+                output[i * 2 + 1] = busA[i * 2 + 1] * gA + busB[i * 2 + 1] * gB;
+            }
+        }
+    } else if (abMode_ == AbMode::Split) {
         // A → left ear, B → right ear; the fader is a balance (§4.5).
         for (std::size_t i = 0; i < frames; ++i) {
             const float d = abTarget_ - x;

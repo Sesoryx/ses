@@ -21,9 +21,11 @@
 // MediaCache arena layout. Qt-free and std-only so both core/render
 // (RenderPlan) and engine/rt (PlanMixer) can include it.
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace ses::core {
@@ -100,21 +102,17 @@ public:
         if (n == 0)
             return 0;
         const int64_t base = writeAbs_.load(std::memory_order_relaxed);
-        std::size_t slot = static_cast<std::size_t>(base % capacityFrames_);
+        const std::size_t slot = static_cast<std::size_t>(base % capacityFrames_);
         // Copy in at most two contiguous runs (ring wrap).
         const std::size_t first = n < static_cast<std::size_t>(capacityFrames_) - slot
                                       ? n
                                       : static_cast<std::size_t>(capacityFrames_) - slot;
-        for (std::size_t i = 0; i < first; ++i) {
-            data_[(slot + i) * 2] = interleaved[i * 2];
-            data_[(slot + i) * 2 + 1] = interleaved[i * 2 + 1];
-        }
+        std::memcpy(data_.data() + slot * 2, interleaved,
+                    first * 2 * sizeof(float));
         if (n > first) {
             const std::size_t rest = n - first;
-            for (std::size_t i = 0; i < rest; ++i) {
-                data_[i * 2] = interleaved[(first + i) * 2];
-                data_[i * 2 + 1] = interleaved[(first + i) * 2 + 1];
-            }
+            std::memcpy(data_.data(), interleaved + first * 2,
+                        rest * 2 * sizeof(float));
         }
         // Publish: consumers that acquire writePos see the samples above.
         writeAbs_.store(base + static_cast<int64_t>(n), std::memory_order_release);
@@ -140,18 +138,40 @@ public:
             oldest = 0;
 
         std::size_t got = 0;
-        for (std::size_t i = 0; i < frameCount; ++i) {
-            const int64_t abs = absStart + static_cast<int64_t>(i);
-            if (abs >= oldest && abs < write) {
-                const std::size_t slot = static_cast<std::size_t>(abs % capacityFrames_);
-                out[i * 2] = data_[slot * 2];
-                out[i * 2 + 1] = data_[slot * 2 + 1];
-                ++got;
-            } else {
-                out[i * 2] = 0.0f;
-                out[i * 2 + 1] = 0.0f;
+        std::size_t firstValid = frameCount;
+        std::size_t lastValid = 0;
+        if (capacityFrames_ > 0 && frameCount > 0) {
+            const int64_t last = absStart + static_cast<int64_t>(frameCount) - 1;
+            if (last >= oldest && absStart < write) {
+                const int64_t lo = absStart > oldest ? absStart : oldest;
+                const int64_t hi = last < write - 1 ? last : write - 1;
+                if (lo <= hi) {
+                    firstValid = static_cast<std::size_t>(lo - absStart);
+                    lastValid = static_cast<std::size_t>(hi - absStart);
+                    got = lastValid - firstValid + 1;
+                }
             }
         }
+        if (got == 0) {
+            std::fill_n(out, frameCount * 2, 0.0f);
+            return 0;
+        }
+        std::fill_n(out, firstValid * 2, 0.0f);
+        std::size_t slot = static_cast<std::size_t>(
+            (absStart + static_cast<int64_t>(firstValid)) % capacityFrames_);
+        std::size_t remaining = got;
+        float* dst = out + firstValid * 2;
+        while (remaining > 0) {
+            const std::size_t run = std::min(
+                remaining, static_cast<std::size_t>(capacityFrames_) - slot);
+            std::memcpy(dst, data_.data() + slot * 2, run * 2 * sizeof(float));
+            dst += run * 2;
+            remaining -= run;
+            slot = 0;
+        }
+        const std::size_t tail = frameCount - (lastValid + 1);
+        if (tail > 0)
+            std::fill_n(out + (lastValid + 1) * 2, tail * 2, 0.0f);
         return got;
     }
 

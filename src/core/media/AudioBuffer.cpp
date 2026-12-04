@@ -44,7 +44,8 @@ void PeakBuilder::pushFrame(float left, float right)
         v = 0.0f;
     v = std::clamp(v, -1.0f, 1.0f);
 
-    ensureLevel(0);
+    if (running_.isEmpty())
+        ensureLevel(0);
     Running& l0 = running_[0];
     if (l0.n == 0) {
         l0.mn = v;

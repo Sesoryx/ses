@@ -11,8 +11,7 @@ MediaCache::BufferPtr MediaCache::insert(const QString& key, BufferPtr buffer)
     const auto it = entries_.constFind(key);
     if (it != entries_.constEnd())
         entry.pinned = it->pinned;
-    entries_.insert(key, std::move(entry));
-    return entries_[key].buffer;
+    return entries_.insert(key, std::move(entry)).value().buffer;
 }
 
 MediaCache::BufferPtr MediaCache::find(const QString& key)
