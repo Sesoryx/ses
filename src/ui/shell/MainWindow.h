@@ -103,6 +103,7 @@ private:
     bool reopenAudioDevice();
     void setAudioStatus(const QString& text, const QString& status = {});
     void refreshMixerCapStatus(); // persistent warning when tracks exceed the mixer cap
+    void refreshAutomationStatus(); // persistent warning for unrecognized automation targets
     QString selectedTrackId() const;
     void routeSelectedTrack(const QString& routing);
     void toggleSelectedTrackField(core::TrackField f);
@@ -144,6 +145,7 @@ private:
     QLabel* engineBadge_ = nullptr;
     QLabel* audioStatusLabel_ = nullptr;
     QLabel* mixerCapBadge_ = nullptr; // P4: surfaces the 32-track mixer-cap fallback
+    QLabel* automationBadge_ = nullptr; // P4: surfaces unrecognized automation targets
     QTimer* planReclaimTimer_ = nullptr;
 
     core::SessionController* session_ = nullptr; // owns ProjectStore + SnapshotJournal

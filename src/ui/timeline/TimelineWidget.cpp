@@ -696,6 +696,11 @@ void TimelineWidget::drawAutomation(QPainter& p)
             p.setPen(QPen(alpha(laneColor, 80), 1));
             p.drawLine(s.rect.left(), s.rect.top(), s.rect.right(), s.rect.top());
             const auto range = laneRange(s.target);
+            // P4 (ROADMAP Remaining): an automation lane whose target the plan
+            // builder cannot resolve is preserved in the project but never
+            // reaches the mixer (DESIGN §11.2). The strip says so in text and
+            // draws the curve muted — never color alone (§4.12).
+            const bool unknownTarget = !s.pseudo && !core::parseAutomationTarget(s.target).known();
             // Default-value midline (dashed) + short label.
             const int dy = valueToY(s.rect, range, s.defaultValue);
             p.setPen(QPen(alpha(laneColor, 60), 1, Qt::DashLine));
@@ -704,7 +709,13 @@ void TimelineWidget::drawAutomation(QPainter& p)
             f.setPixelSize(9);
             p.setFont(f);
             p.setPen(alpha(laneColor, 210));
-            const QString label = s.pseudo ? QStringLiteral("gain —") : s.target.section(QLatin1Char('.'), -1);
+            QString label;
+            if (s.pseudo)
+                label = QStringLiteral("gain —");
+            else if (unknownTarget)
+                label = QStringLiteral("%1 — unrecognized").arg(s.target);
+            else
+                label = s.target.section(QLatin1Char('.'), -1);
             p.drawText(s.rect.adjusted(4, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, label);
             if (s.pseudo)
                 continue; // no polyline yet: the strip invites lane creation
@@ -725,7 +736,12 @@ void TimelineWidget::drawAutomation(QPainter& p)
             // Polyline sampled from the shared core evaluator, one value per
             // visible column, so the drawn curve matches what the mixer and
             // bounce render (linear/step/exp, held flat outside the range).
-            p.setPen(QPen(laneColor, 1.4));
+            // An unrecognized target never affects audio: dashed + muted so
+            // the inert curve cannot be mistaken for a live one.
+            if (unknownTarget)
+                p.setPen(QPen(alpha(laneColor, 110), 1.4, Qt::DashLine));
+            else
+                p.setPen(QPen(laneColor, 1.4));
             QPointF prev;
             bool have = false;
             for (int x = 0; x < W; ++x) {
@@ -755,7 +771,7 @@ void TimelineWidget::drawAutomation(QPainter& p)
                 if (px < -6 || px > W + 6)
                     continue;
                 p.setPen(Qt::NoPen);
-                p.setBrush(accent);
+                p.setBrush(unknownTarget ? alpha(laneColor, 150) : accent);
                 p.drawEllipse(QPointF(px, py), 3.5, 3.5);
             }
             if (gestureLane && (drag_ == Drag::AutomationAdd || drag_ == Drag::AutomationMove)) {

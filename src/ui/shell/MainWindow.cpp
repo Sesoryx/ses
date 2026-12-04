@@ -3,6 +3,7 @@
 #include "core/commands/Commands.h"
 #include "core/media/MediaProbe.h"
 #include "core/persistence/SessionController.h"
+#include "core/render/Automation.h"
 #include "core/render/RenderPlanBuilder.h"
 #include "ui/mixer/AbFader.h"
 #include "ui/mixer/MixerPanel.h"
@@ -426,6 +427,19 @@ void MainWindow::buildStatusBar()
         "buses without track FX or A/B routing."));
     mixerCapBadge_->hide();
     statusBar()->addPermanentWidget(mixerCapBadge_);
+    // P4 remaining item (ROADMAP): automation lanes whose target the plan
+    // builder cannot resolve are preserved in the project but never reach the
+    // mixer (DESIGN §11.2). A persistent badge names them — one fault, one
+    // notification, updated in place (§4.12).
+    automationBadge_ = new QLabel(this);
+    automationBadge_->setObjectName(QStringLiteral("Badge"));
+    automationBadge_->setProperty("status", QStringLiteral("warn"));
+    automationBadge_->setToolTip(QStringLiteral(
+        "These automation lanes name a target this version cannot resolve. "
+        "They are preserved in the project unchanged but do not affect the "
+        "mix."));
+    automationBadge_->hide();
+    statusBar()->addPermanentWidget(automationBadge_);
 }
 
 // ---- actions / menus ------------------------------------------------------------------
@@ -601,6 +615,7 @@ void MainWindow::wireModel()
         refreshTransport();
         positionEmptyState();
         refreshMixerCapStatus();
+        refreshAutomationStatus();
         publishRenderPlan();
         // Sync A/B fader + mode from the model (undo, bus commands) and push
         // them to the engine as RT parameter commands (P4).
@@ -861,6 +876,24 @@ void MainWindow::refreshMixerCapStatus()
     mixerCapBadge_->setText(QStringLiteral("Mixer cap · %1 track(s) beyond 32: both buses, no track FX")
                                 .arg(overflow));
     mixerCapBadge_->show();
+}
+
+void MainWindow::refreshAutomationStatus()
+{
+    if (!automationBadge_)
+        return;
+    int unknown = 0;
+    for (const core::Track& track : model_.project().tracks)
+        for (const core::AutomationLane& lane : track.automation)
+            if (!core::parseAutomationTarget(lane.target).known())
+                ++unknown;
+    if (unknown == 0) {
+        automationBadge_->hide();
+        return;
+    }
+    automationBadge_->setText(
+        QStringLiteral("Automation · %1 unrecognized target(s): kept, not audible").arg(unknown));
+    automationBadge_->show();
 }
 
 QString MainWindow::selectedTrackId() const

@@ -806,6 +806,67 @@ private slots:
         QVERIFY(!capBadge->isVisible());
         QVERIFY(mixer->routingChip(0)->isEnabled());
     }
+
+    void unknownAutomationTargetIsSurfaced()
+    {
+        MainWindow w;
+        w.show();
+        qApp->processEvents();
+
+        QLabel* badge = nullptr;
+        for (QLabel* lbl : w.statusBar()->findChildren<QLabel*>()) {
+            if (lbl->toolTip().contains(QStringLiteral("cannot resolve")))
+                badge = lbl;
+        }
+        QVERIFY(badge);
+
+        // A recognized target never warns.
+        auto& model = w.model();
+        ses::core::Track t;
+        t.id = ses::core::newId();
+        t.name = QStringLiteral("auto");
+        model.push(new ses::core::AddTrackCommand(&model, t));
+        model.push(new ses::core::AddAutomationPointCommand(
+            &model, t.id, QStringLiteral("lane1"), QStringLiteral("track.gain"), 1.0,
+            ses::core::AutomationPoint{ 4800, 1.0 }));
+        qApp->processEvents();
+        QVERIFY(!badge->isVisible());
+
+        // An unrecognized target is preserved in the model but surfaces as a
+        // persistent warning that names the count (one fault, one notification).
+        model.push(new ses::core::AddAutomationPointCommand(
+            &model, t.id, QStringLiteral("lane2"), QStringLiteral("track.bogus"), 0.5,
+            ses::core::AutomationPoint{ 9600, 0.5 }));
+        qApp->processEvents();
+        QVERIFY(badge->isVisible());
+        QVERIFY2(badge->text().contains(QStringLiteral("1 unrecognized target")),
+                 qPrintable(badge->text()));
+
+        // A second unknown lane updates the same badge in place.
+        model.push(new ses::core::AddAutomationPointCommand(
+            &model, t.id, QStringLiteral("lane3"), QStringLiteral("master.gain2"), 0.5,
+            ses::core::AutomationPoint{ 14400, 0.5 }));
+        qApp->processEvents();
+        QVERIFY2(badge->text().contains(QStringLiteral("2 unrecognized target(s)")),
+                 qPrintable(badge->text()));
+
+        // An fx path with a valid shape but an absent id is known (it resolves
+        // to nothing at plan build) and must not count as unrecognized.
+        model.push(new ses::core::AddAutomationPointCommand(
+            &model, t.id, QStringLiteral("lane4"), QStringLiteral("fx.absent.gain"), 1.0,
+            ses::core::AutomationPoint{ 19200, 1.0 }));
+        qApp->processEvents();
+        QVERIFY2(badge->text().contains(QStringLiteral("2 unrecognized target(s)")),
+                 qPrintable(badge->text()));
+
+        // Undoing the unknown lanes hides the badge again.
+        model.undoStack().undo();
+        model.undoStack().undo();
+        model.undoStack().undo();
+        model.undoStack().undo();
+        qApp->processEvents();
+        QVERIFY(!badge->isVisible());
+    }
 };
 
 QTEST_MAIN(TestUi)
