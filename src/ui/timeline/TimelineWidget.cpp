@@ -4,8 +4,12 @@
 #include "core/render/FadeCurve.h"
 #include "ui/theme/ThemeManager.h"
 
+#include <QAction>
+#include <QApplication>
+#include <QContextMenuEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
@@ -16,9 +20,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace ses::ui {
 
+using core::AutomationLane;
 using core::Clip;
 using core::ClipTrim;
 using core::Track;
@@ -253,6 +259,11 @@ void TimelineWidget::paintEvent(QPaintEvent*)
             drawClip(p, track, clip, y);
         }
     }
+
+    // Automation overlay (drawn when the automation tool is active so the
+    // advanced editor appears in context, DESIGN §10.9 progressive disclosure).
+    if (tool_ == Tool::Automation)
+        drawAutomation(p);
 
     // Loop band in ruler.
     if (transport_->loop() && transport_->loopEnd() > transport_->loopStart()) {
@@ -527,6 +538,272 @@ int64_t TimelineWidget::snapSample(int64_t sample, const QString& excludeClip) c
     return bestDist <= threshold ? best : sample;
 }
 
+// ---- automation overlay (P2 task 3) -------------------------------------------
+
+// One 16 px strip per automation lane, stacked at the bottom of the track
+// lane; a track without lanes shows one pseudo strip for its default lane
+// (track.gain) so "click to create a lane" is discoverable.
+QVector<TimelineWidget::AutoStrip> TimelineWidget::automationStrips(int trackIndex) const
+{
+    QVector<AutoStrip> strips;
+    if (trackIndex < 0 || trackIndex >= model_->project().tracks.size())
+        return strips;
+    const Track& track = model_->project().tracks[trackIndex];
+    constexpr int kStripH = 16;
+    const int n = std::max<int>(1, track.automation.size());
+    const int base = laneTop(trackIndex) + trackH_ - n * kStripH;
+    for (int j = 0; j < n; ++j) {
+        AutoStrip s;
+        s.rect = QRect(0, base + j * kStripH, viewport()->width(), kStripH);
+        if (j < track.automation.size()) {
+            const auto& lane = track.automation[j];
+            s.laneId = lane.id;
+            s.target = lane.target;
+            s.defaultValue = lane.defaultValue;
+        } else {
+            s.pseudo = true;
+            s.target = QStringLiteral("track.gain");
+            s.defaultValue = 1.0;
+        }
+        strips.append(s);
+    }
+    return strips;
+}
+
+QPair<double, double> TimelineWidget::laneRange(const QString& target)
+{
+    if (target == QLatin1String("track.gain"))
+        return { 0.0, 2.0 };
+    if (target == QLatin1String("track.pan"))
+        return { -1.0, 1.0 };
+    return { 0.0, 1.0 };
+}
+
+int TimelineWidget::valueToY(const QRect& strip, const QPair<double, double>& range, double v)
+{
+    const double t = std::clamp((v - range.first) / (range.second - range.first), 0.0, 1.0);
+    const int inner = std::max(1, strip.height() - 6);
+    return strip.top() + 3 + int(std::lround((1.0 - t) * inner));
+}
+
+double TimelineWidget::yToValue(const QRect& strip, const QPair<double, double>& range, int y)
+{
+    const int inner = std::max(1, strip.height() - 6);
+    const double t = std::clamp(1.0 - (y - strip.top() - 3) / double(inner), 0.0, 1.0);
+    return range.first + t * (range.second - range.first);
+}
+
+TimelineWidget::AutoHit TimelineWidget::autoHitTest(const QPoint& pos) const
+{
+    AutoHit h;
+    const int ti = trackAtY(pos.y());
+    if (ti < 0)
+        return h;
+    h.track = ti;
+    for (const AutoStrip& s : automationStrips(ti)) {
+        if (!s.rect.contains(pos))
+            continue;
+        h.strip = s;
+        h.value = yToValue(s.rect, laneRange(s.target), pos.y());
+        if (s.pseudo)
+            return h;
+        const Track& track = model_->project().tracks[ti];
+        for (const auto& lane : track.automation) {
+            if (lane.id != s.laneId)
+                continue;
+            for (const auto& pt : lane.points) {
+                const int px = xOfSample(pt.t);
+                const int py = valueToY(s.rect, laneRange(s.target), pt.value);
+                if (std::abs(px - pos.x()) <= 5 && std::abs(py - pos.y()) <= 5) {
+                    h.onPoint = true;
+                    h.t = pt.t;
+                    return h;
+                }
+            }
+        }
+        return h;
+    }
+    return AutoHit{}; // in a track lane but not in a strip
+}
+
+void TimelineWidget::drawAutomation(QPainter& p)
+{
+    ThemeManager* th = ThemeManager::instance();
+    const QColor laneColor = th->color(QStringLiteral("automation"));
+    const QColor accent = th->color(QStringLiteral("accent"));
+    const auto& proj = model_->project();
+    const int W = viewport()->width();
+    const int H = viewport()->height();
+    const int64_t s0 = sampleAtX(0);
+    const int64_t s1 = std::max<int64_t>(s0 + 1, sampleAtX(W));
+
+    for (int i = 0; i < proj.tracks.size(); ++i) {
+        const int yTop = laneTop(i);
+        if (yTop + trackH_ < kRulerHeight || yTop > H)
+            continue;
+        const Track& track = proj.tracks[i];
+        for (const AutoStrip& s : automationStrips(i)) {
+            p.fillRect(s.rect, alpha(th->color(QStringLiteral("panel")), 120));
+            p.setPen(QPen(alpha(laneColor, 80), 1));
+            p.drawLine(s.rect.left(), s.rect.top(), s.rect.right(), s.rect.top());
+            const auto range = laneRange(s.target);
+            // Default-value midline (dashed) + short label.
+            const int dy = valueToY(s.rect, range, s.defaultValue);
+            p.setPen(QPen(alpha(laneColor, 60), 1, Qt::DashLine));
+            p.drawLine(s.rect.left(), dy, s.rect.right(), dy);
+            QFont f = font();
+            f.setPixelSize(9);
+            p.setFont(f);
+            p.setPen(alpha(laneColor, 210));
+            const QString label = s.pseudo ? QStringLiteral("gain —") : s.target.section(QLatin1Char('.'), -1);
+            p.drawText(s.rect.adjusted(4, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, label);
+            if (s.pseudo)
+                continue; // no polyline yet: the strip invites lane creation
+
+            const AutomationLane* lane = nullptr;
+            for (const auto& l : track.automation)
+                if (l.id == s.laneId) {
+                    lane = &l;
+                    break;
+                }
+            if (!lane)
+                continue;
+            const bool gestureLane = auto_.active && auto_.laneId == s.laneId && auto_.trackId == track.id;
+
+            // Polyline across the visible span, held flat outside the first
+            // and last point; "step" segments render as a staircase, the rest
+            // as straight ramps.
+            auto sampleValue = [&](int64_t t) -> std::optional<double> {
+                if (lane->points.isEmpty())
+                    return std::nullopt;
+                if (t <= lane->points.first().t)
+                    return lane->points.first().value;
+                if (t >= lane->points.last().t)
+                    return lane->points.last().value;
+                for (int k = 0; k + 1 < lane->points.size(); ++k) {
+                    const auto& a = lane->points[k];
+                    const auto& b = lane->points[k + 1];
+                    if (a.t <= t && t <= b.t) {
+                        if (b.t == a.t)
+                            return b.value;
+                        const double frac = double(t - a.t) / double(b.t - a.t);
+                        return a.value + frac * (b.value - a.value);
+                    }
+                }
+                return std::nullopt;
+            };
+
+            QPointF prev;
+            bool have = false;
+            auto lineTo = [&](int64_t t, double v) {
+                const QPointF pt(xOfSample(t), valueToY(s.rect, range, v));
+                if (!have) {
+                    prev = pt;
+                    have = true;
+                    return;
+                }
+                p.drawLine(prev, pt);
+                prev = pt;
+            };
+            p.setPen(QPen(laneColor, 1.4));
+            for (int k = 0; k < lane->points.size(); ++k) {
+                const auto& pt = lane->points[k];
+                if (pt.t > s1)
+                    break;
+                if (k == 0 && pt.t > s0)
+                    lineTo(s0, *sampleValue(s0)); // held value entering the view
+                if (pt.curve == QLatin1String("step") && k + 1 < lane->points.size()) {
+                    lineTo(pt.t, pt.value);
+                    lineTo(lane->points[k + 1].t, pt.value); // flat until the next point
+                } else {
+                    lineTo(pt.t, pt.value);
+                }
+            }
+            if (have && lane->points.last().t < s0)
+                lineTo(s1, lane->points.last().value); // wholly left of the view
+            else if (have && lane->points.last().t < s1)
+                lineTo(s1, lane->points.last().value); // held value leaving the view
+
+            // Points; the one under a live gesture draws at its preview spot.
+            for (int k = 0; k < lane->points.size(); ++k) {
+                const auto& pt = lane->points[k];
+                if (gestureLane && drag_ == Drag::AutomationMove && pt.t == auto_.press.t)
+                    continue;
+                const int px = xOfSample(pt.t);
+                const int py = valueToY(s.rect, range, pt.value);
+                if (px < -6 || px > W + 6)
+                    continue;
+                p.setPen(Qt::NoPen);
+                p.setBrush(accent);
+                p.drawEllipse(QPointF(px, py), 3.5, 3.5);
+            }
+            if (gestureLane && (drag_ == Drag::AutomationAdd || drag_ == Drag::AutomationMove)) {
+                const int px = xOfSample(auto_.preview.t);
+                const int py = valueToY(s.rect, range, auto_.preview.value);
+                p.setPen(QPen(accent, 1.5));
+                p.setBrush(alpha(accent, 90));
+                p.drawEllipse(QPointF(px, py), 5, 5);
+            }
+        }
+    }
+}
+
+void TimelineWidget::showFadeCurveMenu(const Hit& h, const QPoint& globalPos)
+{
+    const Clip c = model_->clipCopy(h.clipId);
+    const bool in = h.kind == Drag::FadeIn;
+    const core::Fade f = in ? c.fadeIn : c.fadeOut;
+    QMenu* menu = new QMenu(tr("Fade curve"), this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    const struct { const char* id; const char* label; } curves[] = {
+        { "linear", "Linear" }, { "equalPower", "Equal power" },
+        { "exp", "Exponential" }, { "sCurve", "S-curve" },
+    };
+    for (const auto& cu : curves) {
+        QAction* a = menu->addAction(QString::fromUtf8(cu.label));
+        a->setCheckable(true);
+        a->setChecked(f.curve == QLatin1String(cu.id));
+        connect(a, &QAction::triggered, this, [this, h, in, id = QLatin1String(cu.id)] {
+            const core::Fade cur = in ? model_->clipCopy(h.clipId).fadeIn
+                                      : model_->clipCopy(h.clipId).fadeOut;
+            if (cur.curve == id)
+                return;
+            core::Fade after;
+            after.length = cur.length;
+            after.curve = id;
+            model_->push(new core::SetFadeCommand(model_, h.clipId, in, after));
+        });
+    }
+    menu->popup(globalPos);
+}
+
+void TimelineWidget::showAutomationCurveMenu(const AutoHit& h, const QPoint& globalPos)
+{
+    const QString trackId = model_->project().tracks[h.track].id;
+    core::AutomationPoint p;
+    if (!model_->automationPoint(trackId, h.strip.laneId, h.t, &p))
+        return;
+    QMenu* menu = new QMenu(tr("Point curve"), this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    const struct { const char* id; const char* label; } curves[] = {
+        { "linear", "Linear" }, { "exp", "Exponential" }, { "step", "Step" },
+    };
+    for (const auto& cu : curves) {
+        QAction* a = menu->addAction(QString::fromUtf8(cu.label));
+        a->setCheckable(true);
+        a->setChecked(p.curve == QLatin1String(cu.id));
+        connect(a, &QAction::triggered, this, [this, trackId, laneId = h.strip.laneId, p,
+                                              id = QLatin1String(cu.id)] {
+            if (p.curve == id)
+                return;
+            core::AutomationPoint after = p;
+            after.curve = id;
+            model_->push(new core::MoveAutomationPointCommand(model_, trackId, laneId, p.t, after));
+        });
+    }
+    menu->popup(globalPos);
+}
+
 void TimelineWidget::applyHover(const QPoint& pos)
 {
     const Hit h = hitTest(pos);
@@ -535,6 +812,9 @@ void TimelineWidget::applyHover(const QPoint& pos)
     Qt::CursorShape cursor = Qt::ArrowCursor;
     if (tool_ == Tool::Razor) {
         cursor = Qt::CrossCursor;
+    } else if (tool_ == Tool::Automation) {
+        const AutoHit ah = autoHitTest(pos);
+        cursor = ah.onPoint ? Qt::PointingHandCursor : Qt::ArrowCursor;
     } else if (h.kind == Drag::Scrub) {
         cursor = Qt::PointingHandCursor;
     } else if (!h.clipId.isEmpty()) {
@@ -573,6 +853,35 @@ void TimelineWidget::mousePressEvent(QMouseEvent* ev)
     }
     if (tool_ == Tool::Razor && !h.clipId.isEmpty()) {
         emit splitRequested(h.clipId, sampleAtX(pos.x()));
+        return;
+    }
+    // Automation tool: the strips at the bottom of each track lane own the
+    // click. One press is either "add a point here" or "grab a point";
+    // both commit through the command catalog on release (drag coalescing).
+    if (tool_ == Tool::Automation) {
+        const AutoHit ah = autoHitTest(pos);
+        if (ah.track < 0)
+            return; // outside the strips: automation clicks do nothing
+        auto_ = AutoGesture{};
+        auto_.trackId = model_->project().tracks[ah.track].id;
+        auto_.laneId = ah.strip.pseudo ? core::newId() : ah.strip.laneId;
+        auto_.target = ah.strip.target;
+        auto_.defaultValue = ah.strip.defaultValue;
+        auto_.laneExisted = !ah.strip.pseudo;
+        auto_.active = true;
+        if (ah.onPoint) {
+            core::AutomationPoint grabbed;
+            model_->automationPoint(auto_.trackId, auto_.laneId, ah.t, &grabbed);
+            auto_.press = grabbed;
+            drag_ = Drag::AutomationMove;
+        } else {
+            auto_.press = core::AutomationPoint{ std::max<int64_t>(0, sampleAtX(pos.x())),
+                                                 ah.value, QStringLiteral("linear") };
+            drag_ = Drag::AutomationAdd;
+        }
+        auto_.preview = auto_.press;
+        justAddedValid_ = false;
+        viewport()->update();
         return;
     }
     if (h.clipId.isEmpty()) {
@@ -687,9 +996,64 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent* ev)
         viewport()->update();
         break;
     }
+    case Drag::AutomationAdd:
+    case Drag::AutomationMove: {
+        // The gesture keeps its lane; t follows the cursor (snapped like every
+        // other drag), value maps through the lane's range, clamped.
+        int64_t t = std::max<int64_t>(0, sampleAtX(pos.x()));
+        if (snap_ && !noSnap)
+            t = std::max<int64_t>(0, snapSample(sampleAtX(pos.x()), QString()));
+        AutoStrip strip;
+        bool stripFound = false;
+        const int ti = model_->trackIndex(auto_.trackId);
+        if (ti >= 0)
+            for (const AutoStrip& s : automationStrips(ti))
+                if ((auto_.laneExisted && s.laneId == auto_.laneId) || (!auto_.laneExisted && s.pseudo)) {
+                    strip = s;
+                    stripFound = true;
+                }
+        if (!stripFound)
+            break;
+        auto_.preview.t = t;
+        auto_.preview.value = yToValue(strip.rect, laneRange(auto_.target), pos.y());
+        viewport()->update();
+        break;
+    }
     default:
         break;
     }
+}
+
+void TimelineWidget::mouseDoubleClickEvent(QMouseEvent* ev)
+{
+    if (ev->button() != Qt::LeftButton || tool_ != Tool::Automation)
+        return;
+    const AutoHit ah = autoHitTest(ev->position().toPoint());
+    if (ah.track < 0 || !ah.onPoint)
+        return;
+    // The first click of this double-click may have just added this very
+    // point (press on empty commits an add on release); don't undo it again.
+    if (justAddedValid_ && justAddedT_ == ah.t && justAddedClock_.isValid()
+        && justAddedClock_.elapsed() < QApplication::doubleClickInterval())
+        return;
+    const QString trackId = model_->project().tracks[ah.track].id;
+    model_->push(new core::RemoveAutomationPointsCommand(model_, trackId, ah.strip.laneId,
+                                                        QList<int64_t>{ ah.t }));
+    viewport()->update();
+}
+
+void TimelineWidget::contextMenuEvent(QContextMenuEvent* ev)
+{
+    const QPoint pos = ev->pos();
+    if (tool_ == Tool::Automation) {
+        const AutoHit ah = autoHitTest(pos);
+        if (ah.track >= 0 && ah.onPoint)
+            showAutomationCurveMenu(ah, ev->globalPos());
+        return;
+    }
+    const Hit h = hitTest(pos);
+    if (h.kind == Drag::FadeIn || h.kind == Drag::FadeOut)
+        showFadeCurveMenu(h, ev->globalPos());
 }
 
 void TimelineWidget::mouseReleaseEvent(QMouseEvent* ev)
@@ -700,6 +1064,7 @@ void TimelineWidget::mouseReleaseEvent(QMouseEvent* ev)
     drag_ = Drag::None;
     preview_.clear();
     previewFades_.clear();
+    auto_.active = false;
     marquee_ = QRect();
     applyHover(ev->position().toPoint());
     viewport()->update();
@@ -720,11 +1085,53 @@ void TimelineWidget::commitDrag()
         break;
     }
     case Drag::TrimLeft:
-    case Drag::TrimRight:
-    case Drag::Slip: {
+    case Drag::TrimRight: {
         const ClipTrim after = preview_.value(dragClip_);
         if (!(after == origTrims_.value(dragClip_)))
             model_->push(new core::TrimClipCommand(model_, dragClip_, after));
+        break;
+    }
+    case Drag::Slip: {
+        // Slip is a pure source-offset operation (P2 task 2): it goes through
+        // SlipClipCommand so the clamping setClipTrim path can never touch
+        // length or fades, and it merges as its own command kind.
+        const ClipTrim after = preview_.value(dragClip_);
+        if (after.sourceOffset != origTrims_.value(dragClip_).sourceOffset)
+            model_->push(new core::SlipClipCommand(model_, dragClip_, after.sourceOffset));
+        break;
+    }
+    case Drag::AutomationAdd: {
+        if (!auto_.active)
+            break;
+        auto_.active = false;
+        if (auto_.preview.t == auto_.press.t && auto_.preview.value == auto_.press.value) {
+            model_->push(new core::AddAutomationPointCommand(model_, auto_.trackId, auto_.laneId,
+                                                             auto_.target, auto_.defaultValue,
+                                                             auto_.press));
+        } else {
+            // One gesture = one undo step: add at the press point, then the
+            // drag, wrapped in a macro.
+            auto& stack = model_->undoStack();
+            stack.beginMacro(tr("Draw automation"));
+            stack.push(new core::AddAutomationPointCommand(model_, auto_.trackId, auto_.laneId,
+                                                           auto_.target, auto_.defaultValue,
+                                                           auto_.press));
+            stack.push(new core::MoveAutomationPointCommand(model_, auto_.trackId, auto_.laneId,
+                                                            auto_.press.t, auto_.preview));
+            stack.endMacro();
+        }
+        justAddedT_ = auto_.preview.t;
+        justAddedClock_.start();
+        justAddedValid_ = true;
+        break;
+    }
+    case Drag::AutomationMove: {
+        if (!auto_.active)
+            break;
+        auto_.active = false;
+        if (auto_.preview.t != auto_.press.t || auto_.preview.value != auto_.press.value)
+            model_->push(new core::MoveAutomationPointCommand(model_, auto_.trackId, auto_.laneId,
+                                                              auto_.press.t, auto_.preview));
         break;
     }
     case Drag::FadeIn:

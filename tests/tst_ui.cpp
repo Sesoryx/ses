@@ -14,19 +14,40 @@
 #include "ui/timeline/TimelineWidget.h"
 
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QFile>
 #include <QImage>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QPalette>
+#include <QPointingDevice>
+#include <QScrollBar>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QTemporaryDir>
+#include <QUndoCommand>
+#include <QUndoStack>
 #include <QtTest>
+
+#include <cmath>
+
+#include "core/commands/Commands.h"
 
 using namespace ses::ui;
 
 namespace {
+
+// Synthetic mouse events go through the viewport (QAbstractScrollArea
+// filters viewport events and dispatches them to the subclass handlers).
+void sendMouse(TimelineWidget* tl, QEvent::Type type, const QPoint& p, Qt::MouseButton b,
+               Qt::MouseButtons bs, Qt::KeyboardModifiers mods = Qt::NoModifier)
+{
+    QMouseEvent ev(type, QPointF(p), tl->viewport()->mapToGlobal(p), b, bs, mods,
+                   QPointingDevice::primaryPointingDevice());
+    QApplication::sendEvent(tl->viewport(), &ev);
+}
 
 class FakeEngine final : public ses::engine::Engine {
 public:
@@ -427,6 +448,153 @@ private slots:
                     ++changed;
         QVERIFY2(changed > 20,
                  qPrintable(QStringLiteral("waveform changed only %1 pixels").arg(changed)));
+    }
+
+    // P2 task 3: every timeline gesture commits through the command catalog.
+    void slipGesturePushesSlipCommand()
+    {
+        MainWindow w;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/slip.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 2.0));
+        w.importFiles({ wav });
+        qApp->processEvents();
+        auto& model = w.model();
+        TimelineWidget* tl = w.timeline();
+        tl->setZoom(200.0); // offscreen viewport is narrow; a known zoom makes
+        tl->horizontalScrollBar()->setValue(0); // the geometry deterministic
+
+        // Make slip room: trim to sourceOffset 24000 / length 48000 first.
+        const QString clipId = model.project().tracks[0].clips[0].id;
+        model.push(new ses::core::TrimClipCommand(&model, clipId,
+                                                  ses::core::ClipTrim{ 24000, 48000, 0 }));
+
+        // Alt+drag the clip body = slip (pure source-offset, never snapped).
+        const int cx = tl->xOfSample(24000);
+        const int cy = tl->laneTop(0) + tl->trackHeight() / 2;
+        sendMouse(tl, QEvent::MouseButtonPress, { cx, cy }, Qt::LeftButton, Qt::LeftButton, Qt::AltModifier);
+        sendMouse(tl, QEvent::MouseMove, { cx + 30, cy }, Qt::NoButton, Qt::LeftButton, Qt::AltModifier);
+        sendMouse(tl, QEvent::MouseButtonRelease, { cx + 30, cy }, Qt::LeftButton, Qt::NoButton, Qt::AltModifier);
+
+        const int64_t slipped = int64_t(std::llround(30.0 / tl->zoom() * model.project().sampleRate));
+        const ses::core::Clip after = model.clipCopy(clipId);
+        QCOMPARE(after.sourceOffset, int64_t(24000) + slipped);
+        QCOMPARE(after.length, int64_t(48000)); // slip never touches length/fades
+        QCOMPARE(after.timelineStart, int64_t(0));
+        QCOMPARE(after.fadeIn.length, int64_t(0));
+        QCOMPARE(after.fadeOut.length, int64_t(0));
+
+        // The gesture must push SlipClipCommand, not the clamping trim path.
+        const QUndoCommand* top = model.undoStack().command(model.undoStack().index() - 1);
+        QCOMPARE(top->id(), ses::core::SlipClipCommand::Id);
+        model.undoStack().undo();
+        QCOMPARE(model.clipCopy(clipId).sourceOffset, int64_t(24000));
+        model.undoStack().redo();
+        QCOMPARE(model.clipCopy(clipId).sourceOffset, int64_t(24000) + slipped);
+    }
+
+    void automationGesturesRoundTrip()
+    {
+        MainWindow w;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/auto.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 1.0));
+        w.importFiles({ wav });
+        qApp->processEvents();
+        auto& model = w.model();
+        TimelineWidget* tl = w.timeline();
+        tl->setTool(Tool::Automation);
+        tl->setSnap(false);
+
+        // The strip mirrors valueToY/laneRange exactly (gain range 0..2).
+        const int top = tl->laneTop(0) + tl->trackHeight() - 16;
+        auto pointY = [&](double v) { return top + 3 + int(std::lround((1.0 - v / 2.0) * 10)); };
+
+        // Click the "create lane" strip: one command creates lane + point.
+        const QPoint click(tl->viewport()->width() / 2, pointY(1.0));
+        sendMouse(tl, QEvent::MouseButtonPress, click, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(tl, QEvent::MouseButtonRelease, click, Qt::LeftButton, Qt::NoButton);
+        QCOMPARE(model.project().tracks[0].automation.size(), 1);
+        QCOMPARE(model.project().tracks[0].automation[0].target, QStringLiteral("track.gain"));
+        QCOMPARE(model.project().tracks[0].automation[0].points.size(), 1);
+        const int64_t t0 = model.project().tracks[0].automation[0].points[0].t;
+        const double v0 = model.project().tracks[0].automation[0].points[0].value;
+
+        // Undo drops the lane the click created; redo restores it.
+        model.undoStack().undo();
+        QCOMPARE(model.project().tracks[0].automation.size(), 0);
+        model.undoStack().redo();
+        QCOMPARE(model.project().tracks[0].automation.size(), 1);
+
+        // Drag the point right+up, then a second value-only drag: chained drags
+        // of the same point coalesce into one undo step.
+        const int px = tl->xOfSample(t0);
+        const int64_t moved = int64_t(std::llround(20.0 / tl->zoom() * model.project().sampleRate));
+        sendMouse(tl, QEvent::MouseButtonPress, { px, pointY(v0) }, Qt::LeftButton, Qt::LeftButton);
+        sendMouse(tl, QEvent::MouseMove, { px + 20, pointY(1.6) }, Qt::NoButton, Qt::LeftButton);
+        sendMouse(tl, QEvent::MouseButtonRelease, { px + 20, pointY(1.6) }, Qt::LeftButton, Qt::NoButton);
+        const auto& p1 = model.project().tracks[0].automation[0].points[0];
+        QCOMPARE(p1.t, t0 + moved);
+        QCOMPARE(p1.value, 1.6);
+        const int afterFirstDrag = model.undoStack().index();
+
+        sendMouse(tl, QEvent::MouseButtonPress, { tl->xOfSample(p1.t), pointY(1.6) },
+                  Qt::LeftButton, Qt::LeftButton);
+        sendMouse(tl, QEvent::MouseMove, { tl->xOfSample(p1.t), pointY(1.2) }, Qt::NoButton, Qt::LeftButton);
+        sendMouse(tl, QEvent::MouseButtonRelease, { tl->xOfSample(p1.t), pointY(1.2) },
+                  Qt::LeftButton, Qt::NoButton);
+        QCOMPARE(model.project().tracks[0].automation[0].points[0].t, p1.t);
+        QCOMPARE(model.project().tracks[0].automation[0].points[0].value, 1.2);
+        QCOMPARE(model.undoStack().index(), afterFirstDrag); // merged, not appended
+
+        // One undo restores the press point exactly.
+        model.undoStack().undo();
+        QCOMPARE(model.project().tracks[0].automation[0].points[0].t, t0);
+        QCOMPARE(model.project().tracks[0].automation[0].points[0].value, v0);
+
+        // Double-click deletes through RemoveAutomationPointsCommand.
+        sendMouse(tl, QEvent::MouseButtonDblClick, { tl->xOfSample(t0), pointY(v0) },
+                  Qt::LeftButton, Qt::LeftButton);
+        QCOMPARE(model.project().tracks[0].automation[0].points.size(), 0);
+        model.undoStack().undo();
+        QCOMPARE(model.project().tracks[0].automation[0].points.size(), 1);
+    }
+
+    void fadeContextMenuSetsCurve()
+    {
+        MainWindow w;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wav = dir.path() + QStringLiteral("/fade.wav");
+        QVERIFY(ses::core::writeTestWav(wav, 1.0));
+        w.importFiles({ wav });
+        qApp->processEvents();
+        auto& model = w.model();
+        TimelineWidget* tl = w.timeline();
+
+        const QString clipId = model.project().tracks[0].clips[0].id;
+        model.push(new ses::core::SetFadeCommand(&model, clipId, true,
+                                                 ses::core::Fade{ 2400, QStringLiteral("linear"), {} }));
+
+        // Right-click the fade-in corner handle (top-left of the clip).
+        const QPoint pos(4, tl->laneTop(0) + 11);
+        QContextMenuEvent ev(QContextMenuEvent::Mouse, pos, tl->viewport()->mapToGlobal(pos),
+                             Qt::NoModifier);
+        QApplication::sendEvent(tl->viewport(), &ev);
+        QMenu* menu = tl->findChild<QMenu*>();
+        QVERIFY(menu);
+        for (QAction* a : menu->actions()) {
+            if (a->text() == QStringLiteral("Equal power")) {
+                a->trigger();
+                break;
+            }
+        }
+        QCOMPARE(model.clipCopy(clipId).fadeIn.curve, QStringLiteral("equalPower"));
+        QCOMPARE(model.clipCopy(clipId).fadeIn.length, int64_t(2400)); // length preserved
+        model.undoStack().undo();
+        QCOMPARE(model.clipCopy(clipId).fadeIn.curve, QStringLiteral("linear"));
     }
 };
 

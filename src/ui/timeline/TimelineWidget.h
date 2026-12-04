@@ -9,8 +9,11 @@
 #include "ui/shell/Transport.h"
 
 #include <QAbstractScrollArea>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QMap>
+#include <QPair>
+#include <QRect>
 
 namespace ses::ui {
 
@@ -62,13 +65,16 @@ protected:
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
+    void contextMenuEvent(QContextMenuEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void dragEnterEvent(QDragEnterEvent*) override;
     void dropEvent(QDropEvent*) override;
 
 private:
-    enum class Drag { None, Move, TrimLeft, TrimRight, Slip, FadeIn, FadeOut, Scrub, Marquee };
+    enum class Drag { None, Move, TrimLeft, TrimRight, Slip, FadeIn, FadeOut, Scrub, Marquee,
+                      AutomationAdd, AutomationMove };
     struct Hit {
         Drag kind = Drag::None;
         QString clipId;
@@ -76,15 +82,41 @@ private:
         QRectF rect;
     };
 
+    // One automation strip: the 16 px band at the bottom of a track lane that
+    // carries one AutomationLane's polyline (or the "create lane" strip when
+    // the track has none). Viewport coordinates.
+    struct AutoStrip {
+        QRect rect;
+        QString laneId; // empty for the pseudo (create-lane) strip
+        QString target;
+        double defaultValue = 1.0;
+        bool pseudo = false;
+    };
+    struct AutoHit {
+        int track = -1;
+        AutoStrip strip;
+        bool onPoint = false;
+        int64_t t = 0; // automation point under the cursor (onPoint)
+        double value = 0.0;
+    };
+
     void updateScrollbars();
     void drawRuler(QPainter& p);
     void drawClip(QPainter& p, const core::Track& track, const core::Clip& clip, int laneY);
+    void drawAutomation(QPainter& p);
     Hit hitTest(const QPoint& pos) const;
     int trackAtY(int y) const;
     double niceStepSec() const;
     int64_t snapSample(int64_t sample, const QString& excludeClip) const;
+    QVector<AutoStrip> automationStrips(int trackIndex) const;
+    AutoHit autoHitTest(const QPoint& pos) const;
+    static QPair<double, double> laneRange(const QString& target);
+    static int valueToY(const QRect& strip, const QPair<double, double>& range, double v);
+    static double yToValue(const QRect& strip, const QPair<double, double>& range, int y);
     void applyHover(const QPoint& pos);
     void commitDrag();
+    void showFadeCurveMenu(const Hit& h, const QPoint& globalPos);
+    void showAutomationCurveMenu(const AutoHit& h, const QPoint& globalPos);
     QString timeLabel(double sec) const;
 
     core::ProjectModel* model_;
@@ -108,6 +140,22 @@ private:
     QString hoverClip_;
     Drag hoverKind_ = Drag::None;
     core::MediaCache* mediaCache_ = nullptr; // decoded peak LODs (not owned)
+
+    // Automation gesture (P2 task 3): one pending add or one point drag, all
+    // through the command catalog (Add/Move/RemoveAutomationPoint*).
+    struct AutoGesture {
+        QString trackId, laneId, target;
+        double defaultValue = 1.0;
+        core::AutomationPoint press; // point at press (add anchor / move origin)
+        core::AutomationPoint preview; // live position while dragging
+        bool laneExisted = false;
+        bool active = false;
+    } auto_;
+    // Double-click on a point just added by the first click of this sequence
+    // must not delete it again.
+    int64_t justAddedT_ = -1;
+    QElapsedTimer justAddedClock_;
+    bool justAddedValid_ = false;
 };
 
 } // namespace ses::ui
