@@ -145,6 +145,11 @@ elseif(SES_AUDIOCPP_SOURCE_DIR OR SES_FETCH_AUDIOCPP)
     "niagara_asr,sense_asr,sanotts,pocket_tts_small,builtin_audio_utils,mossformer2,audiosr,universr,meanvc2,tone_color_vc,magenta_realtime_2"
     CACHE STRING "" FORCE)
   set(ENGINE_ENABLE_NATIVE_CPU OFF CACHE BOOL "" FORCE)
+  # Portable CPU kernels require per-ISA ggml-cpu variants with runtime
+  # dispatch: ENGINE_ENABLE_NATIVE_CPU=OFF alone still compiles every enabled
+  # ISA flag into one binary (GGML_AVX2=ON et al. become unconditional), which
+  # is not portable and crashes with SIGILL on the AVX-only reference machine.
+  set(ENGINE_ENABLE_CPU_ALL_VARIANTS ON CACHE BOOL "" FORCE)
   set(ENGINE_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
   set(ENGINE_ENABLE_HIP OFF CACHE BOOL "" FORCE)
   set(ENGINE_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
@@ -190,6 +195,7 @@ endif()
 add_library(ses_inference STATIC
   src/inference/Catalog.cpp
   src/inference/abi/Runtime.cpp
+  src/inference/abi/Vad.cpp
 )
 target_include_directories(ses_inference PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ses_inference PUBLIC Qt6::Core ses_core)
@@ -244,6 +250,25 @@ if(SES_BUILD_TESTS)
   target_link_libraries(tst_inference PRIVATE ses_inference Qt6::Test)
   add_test(NAME inference COMMAND tst_inference)
   set_tests_properties(inference PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+  if(SES_AUDIOCPP_TARGET)
+    # The no-download Silero VAD fixtures live in the audio.cpp tree this build
+    # links against; an archive-based build can point elsewhere with the cache
+    # variables or the SES_VAD_* environment variables. Absent fixtures skip
+    # the tests; they never count as passes.
+    set(SES_SILERO_VAD_DIR "" CACHE PATH
+      "Directory of the bundled silero_vad framework model (audio.cpp assets)")
+    set(SES_VAD_SAMPLE_WAV "" CACHE PATH
+      "Speech WAV fixture for the no-download Silero VAD test")
+    if(NOT SES_SILERO_VAD_DIR AND _ses_audio_cpp_source)
+      set(SES_SILERO_VAD_DIR "${_ses_audio_cpp_source}/assets/framework/models/silero_vad")
+    endif()
+    if(NOT SES_VAD_SAMPLE_WAV AND _ses_audio_cpp_source)
+      set(SES_VAD_SAMPLE_WAV "${_ses_audio_cpp_source}/assets/resources/sample_16k.wav")
+    endif()
+    target_compile_definitions(tst_inference PRIVATE
+      "SES_VAD_MODEL_DIR_DEFAULT=\"${SES_SILERO_VAD_DIR}\""
+      "SES_VAD_SAMPLE_WAV_DEFAULT=\"${SES_VAD_SAMPLE_WAV}\"")
+  endif()
 
   add_executable(tst_engine tests/tst_engine.cpp)
   target_link_libraries(tst_engine PRIVATE ses_engine Qt6::Test)
